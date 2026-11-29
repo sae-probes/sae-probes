@@ -1,6 +1,7 @@
 import random
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import numpy as np
 import xgboost
@@ -68,7 +69,18 @@ def find_best_reg(
     parallel: bool = False,
     penalty: str = "l2",
     seed: int = 1,
+    cv_fold_inputs: Sequence[tuple[Any, Any]] | None = None,
 ) -> BestClassifierResults:
+    """
+    Fit a logistic-regression probe, choosing its regularization strength C by
+    validation AUC on splits of the training set (`get_cv`).
+
+    `cv_fold_inputs` optionally gives, for each validation split in order, the inputs
+    (X_fold_train, X_fold_val) to validate on instead of the corresponding rows of
+    `X_train`. This is how features that were chosen using the labels (the latents of
+    a sparse probe) are validated without a leak: they are chosen again without the
+    validation rows of each split. The final probe is always fitted on `X_train`.
+    """
     # Determine cross-validation strategy
     best_C = None
     if (
@@ -79,8 +91,18 @@ def find_best_reg(
         Cs = np.logspace(5, -5, 10)
         avg_scores = []
 
-        def evaluate_fold(C, train_index, val_index):
-            X_fold_train, X_fold_val = X_train[train_index], X_train[val_index]
+        if cv_fold_inputs is not None:
+            n_splits = len(get_splits(cv, X_train, y_train))  # type: ignore
+            if len(cv_fold_inputs) != n_splits:
+                raise ValueError(
+                    f"cv_fold_inputs has {len(cv_fold_inputs)} entries for {n_splits} validation splits"
+                )
+
+        def evaluate_fold(C, fold, train_index, val_index):
+            if cv_fold_inputs is None:
+                X_fold_train, X_fold_val = X_train[train_index], X_train[val_index]
+            else:
+                X_fold_train, X_fold_val = cv_fold_inputs[fold]
             y_fold_train, y_fold_val = y_train[train_index], y_train[val_index]
 
             if len(np.unique(y_fold_train)) < 2:  # Add check for old version too
@@ -101,13 +123,13 @@ def find_best_reg(
             # Parallelize the inner loop using joblib
             if parallel:
                 fold_scores = Parallel(n_jobs=n_jobs)(
-                    delayed(evaluate_fold)(C, train_index, val_index)
-                    for train_index, val_index in splits  # type: ignore
+                    delayed(evaluate_fold)(C, fold, train_index, val_index)
+                    for fold, (train_index, val_index) in enumerate(splits)  # type: ignore
                 )
             else:
                 fold_scores = [
-                    evaluate_fold(C, train_index, val_index)
-                    for train_index, val_index in splits  # type: ignore
+                    evaluate_fold(C, fold, train_index, val_index)
+                    for fold, (train_index, val_index) in enumerate(splits)  # type: ignore
                 ]
 
             avg_scores.append(np.mean(fold_scores))  # type: ignore

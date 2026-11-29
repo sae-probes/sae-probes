@@ -1,15 +1,23 @@
 import importlib
 import json
+from dataclasses import asdict
 from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
 from sae_lens import SAE
 from transformer_lens import HookedTransformer
 
+from sae_probes import latent_selection
 from sae_probes.constants import RegType, Setting
 from sae_probes.generate_sae_activations import generate_sae_activations
-from sae_probes.latent_selection import SelectionMethod, mean_diff_selection_fn
+from sae_probes.latent_selection import (
+    SelectionMethod,
+    correlation_scores,
+    mean_diff_selection_fn,
+    select_latents,
+)
 from sae_probes.run_sae_evals import (
     get_save_metrics_path,
     get_sorted_indices,
@@ -17,13 +25,14 @@ from sae_probes.run_sae_evals import (
     resolve_selection_method,
     run_sae_eval,
     run_sae_evals,
+    train_k_sparse_probes,
 )
 from sae_probes.utils_data import (
     get_class_imbalance,
     get_dataset_sizes,
     get_training_sizes,
 )
-from sae_probes.utils_training import find_best_reg
+from sae_probes.utils_training import find_best_reg, get_cv, get_splits
 from tests.helpers import TEST_DATASET_NAME, generate_model_activations
 
 # sae_probes/__init__.py re-exports the run_sae_evals function, which shadows the
@@ -165,7 +174,7 @@ def test_get_sorted_indices_with_mean_normalization() -> None:
     )
     y_train = torch.tensor([0, 0, 1, 1])
 
-    sorted_indices = get_sorted_indices(X_train_sae, y_train, "mean_diff")
+    sorted_indices = get_sorted_indices(X_train_sae, y_train, "norm_mean_diff")
     assert torch.equal(sorted_indices, get_sorted_indices(X_train_sae, y_train))
 
     X_normalized = mean_act_normalization(X_train_sae)
@@ -193,9 +202,9 @@ def test_get_sorted_indices_with_custom_normalization() -> None:
         result[:, 0] = X[:, 0]
         return result
 
-    sorted_indices = get_sorted_indices(
-        X_train_sae, y_train, mean_diff_selection_fn(keep_first_dim_only)
-    )
+    sorted_indices = select_latents(
+        X_train_sae, y_train, [3], mean_diff_selection_fn(keep_first_dim_only)
+    )[3]
 
     expected_indices = torch.tensor([0, 1, 2])
 
@@ -224,7 +233,7 @@ def test_get_sorted_indices_different_normalizations_produce_different_results()
     y_train = torch.tensor([0, 0, 1, 1])
 
     indices_without_norm = get_sorted_indices(X_train_sae, y_train, "raw_mean_diff")
-    indices_with_norm = get_sorted_indices(X_train_sae, y_train, "mean_diff")
+    indices_with_norm = get_sorted_indices(X_train_sae, y_train, "norm_mean_diff")
 
     assert not torch.equal(indices_without_norm, indices_with_norm)
 
@@ -679,7 +688,7 @@ def test_run_sae_eval_different_selection_methods_produce_different_indices(
         model_cache_path=model_cache_path,
         batch_size=batch_size,
         ks=[16],
-        selection_method="mean_diff",
+        selection_method="norm_mean_diff",
     )
     assert success_mean
 
@@ -788,7 +797,7 @@ def test_run_sae_eval_binarize_thresholds_at_nonzero(
 
 
 @pytest.mark.parametrize(
-    "selection_method", ["correlation", "firing_rate", "auc", "accuracy", "forward"]
+    "selection_method", ["raw_mean_diff", "correlation", "acc_beam", "auc_beam"]
 )
 def test_run_sae_eval_selection_method_ranks_latents_on_probe_inputs(
     gpt2_l4_sae: SAE,
@@ -838,17 +847,19 @@ def test_run_sae_eval_selection_method_ranks_latents_on_probe_inputs(
         )
 
     activations = captured_activations[0]
-    # continuous probes rank the continuous activations
-    indices = get_sorted_indices(
-        activations.X_train, activations.y_train, selection_method
-    )[:4]
+    # continuous probes select on the continuous activations
+    indices = select_latents(
+        activations.X_train, activations.y_train, [4], selection_method
+    )[4]
     torch.testing.assert_close(
         captured_probe_inputs[0]["X_train"], activations.X_train[:, indices]
     )
-    # binarized probes rank the binarized activations the probe is trained on
-    indices_binarized = get_sorted_indices(
-        activations.X_train != 0, activations.y_train, selection_method
-    )[:4]
+    # binarized probes select on the binarized activations the probe is trained on
+    indices_binarized = select_latents(
+        activations.X_train != 0, activations.y_train, [4], selection_method
+    )[4]
+    # every method other than the default validates without a leak from selection
+    assert all(call["cv_fold_inputs"] is not None for call in captured_probe_inputs)
     torch.testing.assert_close(
         captured_probe_inputs[1]["X_train"],
         activations.X_train[:, indices_binarized] != 0,
@@ -868,6 +879,7 @@ def test_run_sae_eval_selection_method_ranks_latents_on_probe_inputs(
         with open(save_path) as f:
             results = json.load(f)
         assert [item["selection_method"] for item in results] == [selection_method]
+        assert [item["leak_free_validation"] for item in results] == [True]
         assert [item["binarize"] for item in results] == [binarize]
     # the default method's result file is not written
     assert not get_save_metrics_path(
@@ -879,7 +891,7 @@ def test_run_sae_eval_selection_method_ranks_latents_on_probe_inputs(
     ).exists()
 
 
-def test_run_sae_eval_default_selection_is_recorded_as_mean_diff(
+def test_run_sae_eval_default_selection_is_recorded_as_norm_mean_diff(
     gpt2_l4_sae: SAE, tmp_path: Path, gpt2_model: HookedTransformer
 ) -> None:
     model_cache_path = tmp_path / "model_cache"
@@ -909,7 +921,8 @@ def test_run_sae_eval_default_selection_is_recorded_as_mean_diff(
     )
     with open(save_path) as f:
         results = json.load(f)
-    assert results[0]["selection_method"] == "mean_diff"
+    assert results[0]["selection_method"] == "norm_mean_diff"
+    assert results[0]["leak_free_validation"] is False
 
 
 def test_run_sae_eval_deprecated_mean_diff_normalization_maps_to_selection_method(
@@ -960,27 +973,270 @@ def test_run_sae_eval_deprecated_mean_diff_normalization_maps_to_selection_metho
 
 
 def test_resolve_selection_method() -> None:
-    assert resolve_selection_method() == "mean_diff"
-    assert resolve_selection_method("auc") == "auc"
+    assert resolve_selection_method() == "norm_mean_diff"
+    assert resolve_selection_method("auc_beam") == "auc_beam"
+    with pytest.raises(ValueError, match="Invalid selection_method"):
+        resolve_selection_method("auc")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="needs a name"):
+        resolve_selection_method(lambda X, y, ks: {k: torch.arange(k) for k in ks})  # noqa: ARG005
     with pytest.warns(DeprecationWarning):
-        assert resolve_selection_method("mean_diff", "mean") == "mean_diff"
+        assert resolve_selection_method("norm_mean_diff", "mean") == "norm_mean_diff"
     with pytest.warns(DeprecationWarning):
-        assert resolve_selection_method("mean_diff", "none") == "raw_mean_diff"
+        assert resolve_selection_method("norm_mean_diff", "none") == "raw_mean_diff"
 
     def double(X: torch.Tensor) -> torch.Tensor:
         return 2 * X
 
     with pytest.warns(DeprecationWarning):
-        selection_fn = resolve_selection_method("mean_diff", double)
+        selection_fn = resolve_selection_method("norm_mean_diff", double)
     assert callable(selection_fn)
     X = torch.tensor([[0.0, 1.0], [0.0, 3.0], [4.0, 1.0], [2.0, 1.0]])
     y = torch.tensor([0, 0, 1, 1])
-    torch.testing.assert_close(selection_fn(X, y), torch.tensor([6.0, 2.0]))
+    # class-mean differences of 2 * X are [6, 2]
+    assert selection_fn(X, y, [1, 2])[2].tolist() == [0, 1]  # type: ignore[operator]
 
     with pytest.warns(DeprecationWarning), pytest.raises(ValueError, match="not both"):
-        resolve_selection_method("auc", "mean")
+        resolve_selection_method("auc_beam", "mean")
     with (
         pytest.warns(DeprecationWarning),
         pytest.raises(ValueError, match="Invalid mean_diff_normalization"),
     ):
-        resolve_selection_method("mean_diff", "bad")  # type: ignore[arg-type]
+        resolve_selection_method("norm_mean_diff", "bad")  # type: ignore[arg-type]
+
+
+# ----------------------------------------------------------------------------
+# train_k_sparse_probes and leak-free validation
+# ----------------------------------------------------------------------------
+
+
+def _probe_task(
+    n_train: int, n_test: int = 60, n_latents: int = 40, seed: int = 0
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """
+    Sparse activations with balanced labels. Latent 0 is not an activation but the
+    number of the row (training rows are 1..n_train, test rows follow), so that a
+    selection function can tell which rows it was given. Latents 1 and 2 carry the
+    label.
+    """
+    generator = torch.Generator().manual_seed(seed)
+    n = n_train + n_test
+    y = (torch.arange(n) % 2).long()
+    X = torch.rand(n, n_latents, generator=generator)
+    X = X * (torch.rand(n, n_latents, generator=generator) < 0.3)
+    X[:, 1] = X[:, 1] + 0.8 * y
+    X[:, 2] = X[:, 2] + 0.5 * (1 - y)
+    X[:, 0] = torch.arange(1, n + 1)
+    return X[:n_train], y[:n_train], X[n_train:], y[n_train:]
+
+
+def _row_numbers(X: torch.Tensor) -> list[int]:
+    return X[:, 0].long().tolist()
+
+
+def _validation_splits(y_train: torch.Tensor, seed: int = 42) -> list:
+    placeholder = np.zeros((len(y_train), 1))
+    cv = get_cv(placeholder, seed=seed)
+    return list(get_splits(cv, placeholder, y_train))  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("n_train", [10, 60, 300])
+def test_leak_free_validation_never_selects_on_validation_or_test_rows(
+    n_train: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    X_train, y_train, X_test, y_test = _probe_task(n_train)
+    seen_rows: list[list[int]] = []
+    probe_calls = []
+
+    def record_rows(X, y, ks):
+        seen_rows.append(_row_numbers(X))
+        order = torch.argsort(correlation_scores(X[:, 1:], y), descending=True) + 1
+        return {k: order[:k] for k in ks}
+
+    def capture_probe_inputs(**kwargs):
+        probe_calls.append(kwargs)
+        return find_best_reg(**kwargs)
+
+    monkeypatch.setattr(run_sae_evals_module, "find_best_reg", capture_probe_inputs)
+    ks = [1, 3]
+    results = train_k_sparse_probes(
+        X_train, y_train, X_test, y_test, ks, "l2", selection_method=record_rows
+    )
+
+    # leave-two-out for n <= 12, 6 folds for n < 128, one held-out block otherwise
+    splits = _validation_splits(y_train)
+    assert len(splits) == {10: 25, 60: 6, 300: 1}[n_train]
+    # one selection on all training rows, and one for each validation split
+    assert len(seen_rows) == 1 + len(splits)
+    assert seen_rows[0] == list(range(1, n_train + 1))
+    for (train_index, val_index), rows in zip(splits, seen_rows[1:]):
+        assert rows == [int(i) + 1 for i in train_index]
+        assert not set(rows) & {int(i) + 1 for i in val_index}
+    # test rows are numbered after the training rows
+    assert max(max(rows) for rows in seen_rows) == n_train
+    assert min(_row_numbers(X_test)) == n_train + 1
+
+    # each split is validated on the latents selected inside it; the final probe uses
+    # the latents selected on all training rows
+    for k, result, call in zip(ks, results, probe_calls):
+        selected = record_rows(X_train, y_train, [k])[k]
+        assert result.k == k and result.indices == selected.tolist()
+        torch.testing.assert_close(call["X_train"], X_train[:, selected])
+        torch.testing.assert_close(call["X_test"], X_test[:, selected])
+        assert len(call["cv_fold_inputs"]) == len(splits)
+        for (train_index, val_index), fold in zip(splits, call["cv_fold_inputs"]):
+            train_index = torch.as_tensor(np.asarray(train_index))
+            val_index = torch.as_tensor(np.asarray(val_index))
+            in_split = record_rows(X_train[train_index], y_train[train_index], [k])[k]
+            torch.testing.assert_close(fold[0], X_train[train_index][:, in_split])
+            torch.testing.assert_close(fold[1], X_train[val_index][:, in_split])
+        assert 0.0 <= result.metrics.val_auc <= 1.0
+
+
+def test_default_method_keeps_the_original_validation_exactly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    X_train, y_train, X_test, y_test = _probe_task(300, n_latents=120)
+    probe_calls = []
+
+    def capture_probe_inputs(**kwargs):
+        probe_calls.append(kwargs)
+        return find_best_reg(**kwargs)
+
+    monkeypatch.setattr(run_sae_evals_module, "find_best_reg", capture_probe_inputs)
+    ks = [1, 4, 16]
+    results = train_k_sparse_probes(X_train, y_train, X_test, y_test, ks, "l1")
+    assert all(call["cv_fold_inputs"] is None for call in probe_calls)
+
+    # the pipeline as it was before selection methods existed
+    X_normalized = mean_act_normalization(X_train)
+    diff = X_normalized[y_train == 1].mean(dim=0) - X_normalized[y_train == 0].mean(
+        dim=0
+    )
+    sorted_indices = torch.argsort(torch.abs(diff), descending=True, stable=True)
+    for k, result in zip(ks, results):
+        top = sorted_indices[:k]
+        expected = find_best_reg(
+            X_train=X_train[:, top],
+            y_train=y_train,
+            X_test=X_test[:, top],
+            y_test=y_test,
+            n_jobs=-1,
+            parallel=False,
+            penalty="l1",
+            seed=42,
+        )
+        assert result.indices == top.tolist()
+        # exactly the same numbers, not approximately
+        assert asdict(result.metrics) == asdict(expected.metrics)
+
+    explicit = train_k_sparse_probes(
+        X_train,
+        y_train,
+        X_test,
+        y_test,
+        ks,
+        "l1",
+        selection_method="norm_mean_diff",
+        leak_free_validation=False,
+    )
+    assert explicit == results
+
+
+def test_leak_free_validation_can_be_turned_on_for_the_default_method(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    X_train, y_train, X_test, y_test = _probe_task(300)
+    seen_rows: list[list[int]] = []
+    original_scores = latent_selection.norm_mean_diff_scores
+
+    def record_rows(X: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        seen_rows.append(_row_numbers(X))
+        return original_scores(X, y)
+
+    monkeypatch.setattr(latent_selection, "norm_mean_diff_scores", record_rows)
+    args = (X_train, y_train, X_test, y_test, [2, 8], "l2")
+
+    default = train_k_sparse_probes(*args)
+    assert seen_rows == [list(range(1, 301))]
+
+    seen_rows.clear()
+    leak_free = train_k_sparse_probes(*args, leak_free_validation=True)
+    # validation holds out the last 60 of the 300 training rows: the latents it uses are
+    # selected on the first 240 only
+    assert seen_rows == [list(range(1, 301)), list(range(1, 241))]
+    # the latents of the final probe do not change
+    assert [r.indices for r in leak_free] == [r.indices for r in default]
+
+
+@pytest.mark.parametrize("selection_method", ["correlation", "acc_beam", "callable"])
+def test_leak_free_validation_can_be_turned_off(
+    selection_method, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    X_train, y_train, X_test, y_test = _probe_task(300)
+    probe_calls = []
+
+    def capture_probe_inputs(**kwargs):
+        probe_calls.append(kwargs)
+        return find_best_reg(**kwargs)
+
+    def first_latents(X, y, ks):  # noqa: ARG001
+        return {k: torch.arange(1, k + 1) for k in ks}
+
+    if selection_method == "callable":
+        selection_method = first_latents
+    monkeypatch.setattr(run_sae_evals_module, "find_best_reg", capture_probe_inputs)
+    args = (X_train, y_train, X_test, y_test, [2], "l2", selection_method)
+    for leak_free_validation, expected in ((None, True), (True, True), (False, False)):
+        probe_calls.clear()
+        train_k_sparse_probes(*args, leak_free_validation=leak_free_validation)
+        assert (probe_calls[0]["cv_fold_inputs"] is not None) is expected
+
+
+def test_leak_free_validation_removes_the_optimism_from_selection() -> None:
+    # labels that have nothing to do with the activations
+    generator = torch.Generator().manual_seed(0)
+    X_train = torch.rand(300, 3000, generator=generator)
+    X_test = torch.rand(200, 3000, generator=generator)
+    y_train = (torch.randperm(300, generator=generator) % 2).long()
+    y_test = (torch.randperm(200, generator=generator) % 2).long()
+    args = (X_train, y_train, X_test, y_test, [16], "l2", "correlation")
+
+    (original,) = train_k_sparse_probes(*args, leak_free_validation=False)
+    (leak_free,) = train_k_sparse_probes(*args)
+
+    assert original.indices == leak_free.indices
+    # 16 latents picked out of 3,000 for their correlation with the labels of all
+    # training rows also "predict" the held-out training rows
+    assert original.metrics.val_auc > leak_free.metrics.val_auc + 0.15
+    assert leak_free.metrics.val_auc < 0.7
+    assert abs(original.metrics.test_auc - 0.5) < 0.15
+
+
+def test_train_k_sparse_probes_with_few_rows_and_binarized_inputs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    probe_calls = []
+
+    def capture_probe_inputs(**kwargs):
+        probe_calls.append(kwargs)
+        return find_best_reg(**kwargs)
+
+    monkeypatch.setattr(run_sae_evals_module, "find_best_reg", capture_probe_inputs)
+
+    # 3 or fewer training rows: no validation at all, so nothing to select again
+    X_train, y_train, X_test, y_test = _probe_task(3)
+    train_k_sparse_probes(X_train, y_train, X_test, y_test, [2], "l2", "correlation")
+    assert probe_calls[0]["cv_fold_inputs"] is None
+
+    probe_calls.clear()
+    X_train, y_train, X_test, y_test = _probe_task(200)
+    (result,) = train_k_sparse_probes(
+        X_train, y_train, X_test, y_test, [3], "l2", "auc_beam", binarize=True
+    )
+    selected = select_latents(X_train != 0, y_train, [3], "auc_beam")[3]
+    assert result.indices == selected.tolist()
+    in_split = select_latents(X_train[:160] != 0, y_train[:160], [3], "auc_beam")[3]
+    (fold,) = probe_calls[0]["cv_fold_inputs"]
+    assert probe_calls[0]["X_train"].dtype == torch.bool
+    torch.testing.assert_close(fold[0], X_train[:160][:, in_split] != 0)
+    torch.testing.assert_close(fold[1], X_train[160:][:, in_split] != 0)

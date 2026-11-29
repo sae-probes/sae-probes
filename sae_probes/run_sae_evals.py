@@ -1,10 +1,11 @@
 import json
 import warnings
-from collections.abc import Callable
-from dataclasses import asdict
+from collections.abc import Callable, Sequence
+from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
+import numpy as np
 import torch
 from sae_lens import SAE
 from sklearn.exceptions import ConvergenceWarning
@@ -18,10 +19,13 @@ from sae_probes.constants import (
 from sae_probes.generate_model_activations import ensure_dataset_activations
 from sae_probes.generate_sae_activations import generate_sae_activations
 from sae_probes.latent_selection import (
+    DEFAULT_SELECTION_METHOD,
     SelectionFn,
     SelectionMethod,
     mean_diff_selection_fn,
+    select_latents,
     selection_method_name,
+    uses_leak_free_validation,
 )
 from sae_probes.latent_selection import get_sorted_indices as get_sorted_indices
 from sae_probes.latent_selection import (
@@ -35,7 +39,7 @@ from sae_probes.utils_data import (
     get_training_sizes,
 )
 from sae_probes.utils_tmp import resolve_model_cache_path
-from sae_probes.utils_training import find_best_reg
+from sae_probes.utils_training import Metrics, find_best_reg, get_cv, get_splits
 
 warnings.simplefilter("ignore", category=ConvergenceWarning)
 
@@ -64,7 +68,8 @@ def get_save_metrics_path(
     num_train: int | None = None,
     corrupt_frac: float | None = None,
     frac: float | None = None,
-    selection_method: SelectionMethod | SelectionFn = "mean_diff",
+    selection_method: SelectionMethod | SelectionFn = DEFAULT_SELECTION_METHOD,
+    leak_free_validation: bool | None = None,
 ):
     description_string = f"{dataset}_{hook_name}"
 
@@ -88,8 +93,12 @@ def get_save_metrics_path(
     if binarize:
         reg_type_str = f"{reg_type_str}_binarized"
     # the default method keeps the original file names, so existing results stay valid
-    if selection_method != "mean_diff":
+    if selection_method != DEFAULT_SELECTION_METHOD:
         reg_type_str = f"{reg_type_str}_sel-{selection_method_name(selection_method)}"
+    # results with a non-default validation for the method get their own files too
+    leak_free = uses_leak_free_validation(selection_method, leak_free_validation)
+    if leak_free != uses_leak_free_validation(selection_method):
+        reg_type_str = f"{reg_type_str}_{'leakfree' if leak_free else 'origval'}"
 
     if extra_string != "_":
         if not extra_string.endswith("_"):
@@ -108,33 +117,145 @@ def get_save_metrics_path(
 
 
 def resolve_selection_method(
-    selection_method: SelectionMethod | SelectionFn = "mean_diff",
+    selection_method: SelectionMethod | SelectionFn = DEFAULT_SELECTION_METHOD,
     mean_diff_normalization: (
         Literal["mean", "none"] | Callable[[torch.Tensor], torch.Tensor] | None
     ) = None,
 ) -> SelectionMethod | SelectionFn:
-    """Map the deprecated `mean_diff_normalization` argument onto `selection_method`."""
+    """
+    Check `selection_method` (an unknown name, or a callable without a usable name,
+    raises a ValueError) and map the deprecated `mean_diff_normalization` argument
+    onto it.
+    """
     if mean_diff_normalization is None:
+        selection_method_name(selection_method)
         return selection_method
     warnings.warn(
         "`mean_diff_normalization` is deprecated and will be removed in a future "
-        'version. Use `selection_method` instead: "mean_diff" replaces "mean", '
+        'version. Use `selection_method` instead: "norm_mean_diff" replaces "mean", '
         '"raw_mean_diff" replaces "none", and a custom normalization can be passed as '
         "`selection_method=mean_diff_selection_fn(normalize_fn)`.",
         DeprecationWarning,
         stacklevel=3,
     )
-    if selection_method != "mean_diff":
+    if selection_method != DEFAULT_SELECTION_METHOD:
         raise ValueError(
             "Pass `selection_method` or the deprecated `mean_diff_normalization`, not both"
         )
     if mean_diff_normalization == "mean":
-        return "mean_diff"
+        return "norm_mean_diff"
     if mean_diff_normalization == "none":
         return "raw_mean_diff"
     if callable(mean_diff_normalization):
         return mean_diff_selection_fn(mean_diff_normalization)
     raise ValueError(f"Invalid mean_diff_normalization: {mean_diff_normalization}")
+
+
+@dataclass
+class KSparseProbeResult:
+    k: int
+    indices: list[int]
+    metrics: Metrics
+
+
+def train_k_sparse_probes(
+    X_train: torch.Tensor,
+    y_train: torch.Tensor,
+    X_test: torch.Tensor,
+    y_test: torch.Tensor,
+    ks: Sequence[int],
+    reg_type: RegType,
+    selection_method: SelectionMethod | SelectionFn = DEFAULT_SELECTION_METHOD,
+    leak_free_validation: bool | None = None,
+    binarize: bool = False,
+    seed: int = 42,
+    device: str | torch.device | None = None,
+) -> list[KSparseProbeResult]:
+    """
+    For each k, choose k latents with `selection_method` on the training set and
+    train and test a probe on them.
+
+    The latents are selected once, for all values of k, on all training rows (never
+    on test rows). The probe's regularization strength is then chosen on validation
+    splits of the training set. With leak-free validation (see
+    `sae_probes.latent_selection.uses_leak_free_validation` for when it applies), the
+    selection is run again for each validation split on that split's training rows
+    only, the probe is validated on the latents chosen there, and the reported
+    `val_auc` is not inflated by selection. The final probe is always fitted on all
+    training rows with the latents selected on all of them.
+
+    With `binarize`, latents are selected on, and probes trained on, whether each
+    latent is active. `device` is where "acc_beam" and "auc_beam" run their search.
+    """
+    selection_method_name(selection_method)
+    leak_free = uses_leak_free_validation(selection_method, leak_free_validation)
+
+    def probe_inputs(X: torch.Tensor) -> torch.Tensor:
+        return X != 0 if binarize else X
+
+    # select latents on what the probe will see
+    X_select = probe_inputs(X_train)
+    selected = select_latents(X_select, y_train, ks, selection_method, device=device)
+
+    splits: list[tuple[Any, Any]] = []
+    selected_in_split: list[dict[int, torch.Tensor]] | None = None
+    # (find_best_reg does not validate with 3 or fewer training rows)
+    if leak_free and X_train.shape[0] > 3:
+        # the same splits as find_best_reg, which only depend on the labels and the seed
+        placeholder = np.zeros((X_train.shape[0], 1))
+        cv = get_cv(placeholder, seed=seed)
+        splits = list(get_splits(cv, placeholder, y_train))  # type: ignore[arg-type]
+        selected_in_split = []
+        for train_index, _ in splits:
+            y_inner = _rows(y_train, train_index)
+            if len(torch.unique(y_inner)) < 2:
+                # find_best_reg gives this split a neutral score without fitting a probe
+                selected_in_split.append(selected)
+                continue
+            selected_in_split.append(
+                select_latents(
+                    _rows(X_select, train_index),
+                    y_inner,
+                    ks,
+                    selection_method,
+                    device=device,
+                )
+            )
+
+    results = []
+    for k in tqdm(ks):
+        indices = selected[k]
+        cv_fold_inputs = None
+        if selected_in_split is not None:
+            cv_fold_inputs = []
+            for (train_index, val_index), in_split in zip(splits, selected_in_split):
+                X_split = probe_inputs(X_train[:, in_split[k]])
+                cv_fold_inputs.append((X_split[train_index], X_split[val_index]))
+        best = find_best_reg(
+            X_train=probe_inputs(X_train[:, indices]),
+            y_train=y_train,
+            X_test=probe_inputs(X_test[:, indices]),
+            y_test=y_test,
+            n_jobs=-1,
+            parallel=False,
+            penalty=reg_type,
+            seed=seed,
+            cv_fold_inputs=cv_fold_inputs,
+        )
+        results.append(
+            KSparseProbeResult(k=k, indices=indices.tolist(), metrics=best.metrics)
+        )
+    return results
+
+
+def _rows(X: torch.Tensor, index: Any) -> torch.Tensor:
+    """X[index], as a view (no copy) when the rows are one contiguous block."""
+    index = np.asarray(index)
+    if len(index) > 0 and np.array_equal(
+        index, np.arange(index[0], index[0] + len(index))
+    ):
+        return X[int(index[0]) : int(index[0]) + len(index)]
+    return X[torch.as_tensor(index, dtype=torch.long)]
 
 
 def run_sae_eval(
@@ -157,17 +278,28 @@ def run_sae_eval(
         Literal["mean", "none"] | Callable[[torch.Tensor], torch.Tensor] | None
     ) = None,
     seed: int = 42,
-    selection_method: SelectionMethod | SelectionFn = "mean_diff",
+    selection_method: SelectionMethod | SelectionFn = DEFAULT_SELECTION_METHOD,
+    leak_free_validation: bool | None = None,
 ):
     """
-    Train k-sparse probes on the k SAE latents ranked best by `selection_method` on
-    the training set: "mean_diff" (default, the method from the original paper),
-    "raw_mean_diff", "correlation", "firing_rate", "auc", "accuracy", "forward", or a
-    callable taking (X_train, y_train) and returning one score per latent (larger is
-    better).
-    See `sae_probes.latent_selection` for what each method does.
+    Train k-sparse probes on the k SAE latents that `selection_method` chooses on the
+    training set: "norm_mean_diff" (default, the method from the original paper),
+    "raw_mean_diff", "correlation", "acc_beam", "auc_beam", or a callable
+    `select(X_train, y_train, ks) -> {k: indices}` returning, for each k, the indices
+    of the k chosen latents. See `sae_probes.latent_selection` for what each method
+    does. "acc_beam" and "auc_beam" run their search on `device`.
 
-    With `binarize=True` (normal setting), latents are ranked on the binarized
+    `leak_free_validation` controls how the probe's regularization strength is
+    validated. The original validation selects latents on all training rows and then
+    holds some of them out, so the held-out rows have already influenced the
+    selection; leak-free validation selects the latents again inside each validation
+    split. None (default): leak-free for every selection method except
+    "norm_mean_diff", which keeps the original validation so that existing results
+    reproduce exactly. True: leak-free for every method. False: the original
+    validation for every method (this lets validation rows influence selection, and
+    is there for comparison with older results).
+
+    With `binarize=True` (normal setting), latents are selected on the binarized
     activations that the probe is trained on. Versions up to 0.4.2 ranked latents on
     the continuous activations and binarized afterwards.
 
@@ -176,6 +308,7 @@ def run_sae_eval(
     selection_method = resolve_selection_method(
         selection_method, mean_diff_normalization
     )
+    leak_free = uses_leak_free_validation(selection_method, leak_free_validation)
     activations = generate_sae_activations(
         sae=sae,
         setting=setting,
@@ -203,44 +336,34 @@ def run_sae_eval(
             ks = [16, 128]
 
     all_metrics = []
-    binarize_probe_inputs = binarize and setting == "normal"
-    # rank latents on what the probe will see
-    X_train_for_selection = X_train_sae != 0 if binarize_probe_inputs else X_train_sae
-    sorted_indices = get_sorted_indices(
-        X_train_for_selection, y_train, selection_method, k_max=max(ks)
+    results = train_k_sparse_probes(
+        X_train=X_train_sae,
+        y_train=y_train,
+        X_test=X_test_sae,
+        y_test=y_test,
+        ks=ks,
+        reg_type=reg_type,
+        selection_method=selection_method,
+        leak_free_validation=leak_free,
+        binarize=binarize and setting == "normal",
+        seed=seed,
+        device=device,
     )
 
-    for k in tqdm(ks):
-        selected_indices = sorted_indices[:k]
-        X_train_filtered = X_train_sae[:, selected_indices]
-        X_test_filtered = X_test_sae[:, selected_indices]
-
-        if binarize_probe_inputs:
-            X_train_filtered = X_train_filtered != 0
-            X_test_filtered = X_test_filtered != 0
-
-        results = find_best_reg(
-            X_train=X_train_filtered,
-            y_train=y_train,
-            X_test=X_test_filtered,
-            y_test=y_test,
-            n_jobs=-1,
-            parallel=False,
-            penalty=reg_type,
-            seed=seed,
-        )
-        metrics = asdict(results.metrics)
+    for result in results:
+        metrics = asdict(result.metrics)
 
         # Add metadata to metrics
         metrics.update(
             {
-                "k": k,
+                "k": result.k,
                 "dataset": dataset,
                 "hook_name": hook_name,
                 "reg_type": reg_type,
                 "binarize": binarize,
                 "selection_method": selection_method_name(selection_method),
-                "indices": selected_indices.tolist(),
+                "leak_free_validation": leak_free,
+                "indices": result.indices,
             }
         )
 
@@ -264,6 +387,7 @@ def run_sae_eval(
         frac=frac,
         sae_results_path=results_path,
         selection_method=selection_method,
+        leak_free_validation=leak_free_validation,
     )
 
     print(f"Saving results to {save_path}")
@@ -290,17 +414,30 @@ def run_sae_evals(
         Literal["mean", "none"] | Callable[[torch.Tensor], torch.Tensor] | None
     ) = None,
     seed: int = 42,
-    selection_method: SelectionMethod | SelectionFn = "mean_diff",
+    selection_method: SelectionMethod | SelectionFn = DEFAULT_SELECTION_METHOD,
+    leak_free_validation: bool | None = None,
 ):
     """
     Run the sparse probing benchmark for an SAE on every dataset.
 
     `selection_method` chooses how the k latents of each k-sparse probe are picked on
-    the training set: "mean_diff" (default, the method from the original paper),
-    "raw_mean_diff", "correlation", "firing_rate", "auc", "accuracy", "forward", or a
-    callable taking (X_train, y_train) and returning one score per latent. See
-    `sae_probes.latent_selection` for what each method does. Results for non-default
-    methods are saved under separate file names.
+    the training set: "norm_mean_diff" (default, the method from the original paper),
+    "raw_mean_diff", "correlation", "acc_beam", "auc_beam", or a callable
+    `select(X_train, y_train, ks) -> {k: indices}` returning, for each k, the indices
+    of the k chosen latents (it must be a named function, or have a `name` attribute).
+    See `sae_probes.latent_selection` for what each method does. "acc_beam" and
+    "auc_beam" search for the best set of latents and want a GPU (`device`). Results
+    for non-default methods are saved under separate file names.
+
+    `leak_free_validation` controls how the probe's regularization strength is
+    validated. The original validation selects latents on all training rows and then
+    holds some of them out, so the held-out rows have already influenced the
+    selection; leak-free validation selects the latents again inside each validation
+    split, on the rows the probe is fitted on. None (default): leak-free for every
+    selection method except "norm_mean_diff", which keeps the original validation so
+    that existing results reproduce exactly. True: leak-free for every method. False:
+    the original validation for every method (this lets validation rows influence
+    selection, and is there for comparison with older results).
 
     `mean_diff_normalization` is deprecated; use `selection_method`.
     """
@@ -329,6 +466,7 @@ def run_sae_evals(
                     setting=setting,
                     sae_results_path=results_path,
                     selection_method=selection_method,
+                    leak_free_validation=leak_free_validation,
                 )
                 if save_path.exists():
                     print(
@@ -351,6 +489,7 @@ def run_sae_evals(
                         results_path=results_path,
                         device=device,
                         selection_method=selection_method,
+                        leak_free_validation=leak_free_validation,
                         seed=seed,
                     )
                     assert success
@@ -368,6 +507,7 @@ def run_sae_evals(
                         num_train=num_train,
                         sae_results_path=results_path,
                         selection_method=selection_method,
+                        leak_free_validation=leak_free_validation,
                     )
                     if save_path.exists():
                         print(
@@ -390,6 +530,7 @@ def run_sae_evals(
                             results_path=results_path,
                             device=device,
                             selection_method=selection_method,
+                            leak_free_validation=leak_free_validation,
                             seed=seed,
                         )
                         assert success
@@ -405,6 +546,7 @@ def run_sae_evals(
                         frac=frac,
                         sae_results_path=results_path,
                         selection_method=selection_method,
+                        leak_free_validation=leak_free_validation,
                     )
                     if save_path.exists():
                         print(
@@ -427,6 +569,7 @@ def run_sae_evals(
                             results_path=results_path,
                             device=device,
                             selection_method=selection_method,
+                            leak_free_validation=leak_free_validation,
                             seed=seed,
                         )
                         assert success

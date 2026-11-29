@@ -1,21 +1,32 @@
+from functools import partial
+
 import numpy as np
 import pytest
 import torch
+from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import roc_auc_score
 
 from sae_probes.latent_selection import (
+    DEFAULT_SELECTION_METHOD,
+    RANKING_METHODS,
     SELECTION_METHODS,
+    _fit_logistic,
+    _ProbeBeam,
     accuracy_scores,
     auc_scores,
+    beam_search,
     correlation_scores,
     firing_rate_scores,
-    forward_selection_order,
-    get_selection_scores,
     get_sorted_indices,
     mean_act_normalization,
     mean_diff_scores,
     mean_diff_selection_fn,
+    norm_mean_diff_scores,
+    rank_by,
+    raw_mean_diff_scores,
+    select_latents,
     selection_method_name,
+    uses_leak_free_validation,
 )
 from sae_probes.run_sae_evals import get_save_metrics_path
 
@@ -123,6 +134,38 @@ def test_accuracy_scores_constant_latent_gets_majority_class_accuracy() -> None:
     assert accuracy_scores(X, y).tolist() == pytest.approx([0.75, 0.75])
 
 
+def _original_default_order(X: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """The selection rule as it was written before selection methods existed."""
+    X = X.float()
+    col_means = X.abs().sum(dim=0) / ((X != 0).sum(dim=0) + 1e-6)
+    X_normalized = X / (col_means + 1e-6)
+    diff = X_normalized[y == 1].mean(dim=0) - X_normalized[y == 0].mean(dim=0)
+    return torch.argsort(torch.abs(diff), descending=True, stable=True)
+
+
+def _train_accuracy(X: torch.Tensor, y: torch.Tensor, indices: torch.Tensor) -> float:
+    features = X[:, indices].numpy().astype(np.float64)
+    probe = LogisticRegression(C=1.0, max_iter=1000).fit(features, y.numpy())
+    return float(probe.score(features, y.numpy()))
+
+
+def _redundant_task(
+    n_samples: int = 400, n_noise: int = 20, seed: int = 0
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    The label is the sign of a + b. Latents 0 and 1 are two copies of a (the stronger
+    signal, so they are the two latents most correlated with the label), latent 2 is
+    b, and the rest are noise.
+    """
+    generator = torch.Generator().manual_seed(seed)
+    a = torch.randn(n_samples, generator=generator)
+    b = 0.6 * torch.randn(n_samples, generator=generator)
+    y = (a + b > 0).long()
+    noise = torch.randn(n_samples, n_noise, generator=generator)
+    a_copy = a + 0.01 * torch.randn(n_samples, generator=generator)
+    return torch.cat([torch.stack([a, a_copy, b], dim=1), noise], dim=1), y
+
+
 def test_mean_diff_scores_match_the_original_rule() -> None:
     X, y = _sparse_activations()
     X_normalized = mean_act_normalization(X)
@@ -130,14 +173,13 @@ def test_mean_diff_scores_match_the_original_rule() -> None:
         X_normalized[y == 1].mean(dim=0) - X_normalized[y == 0].mean(dim=0)
     ).abs()
     torch.testing.assert_close(mean_diff_scores(X, y, mean_act_normalization), expected)
-    torch.testing.assert_close(get_selection_scores(X, y, "mean_diff"), expected)
-    torch.testing.assert_close(get_selection_scores(X, y), expected)
+    torch.testing.assert_close(norm_mean_diff_scores(X, y), expected)
 
 
 def test_raw_mean_diff_scores_use_unnormalized_activations() -> None:
     X, y = _sparse_activations()
     expected = (X[y == 1].mean(dim=0) - X[y == 0].mean(dim=0)).abs()
-    torch.testing.assert_close(get_selection_scores(X, y, "raw_mean_diff"), expected)
+    torch.testing.assert_close(raw_mean_diff_scores(X, y), expected)
 
 
 def test_firing_rate_scores_are_the_difference_in_firing_rates() -> None:
@@ -145,7 +187,6 @@ def test_firing_rate_scores_are_the_difference_in_firing_rates() -> None:
     active = (X != 0).float()
     expected = (active[y == 1].mean(dim=0) - active[y == 0].mean(dim=0)).abs()
     torch.testing.assert_close(firing_rate_scores(X, y), expected)
-    torch.testing.assert_close(get_selection_scores(X, y, "firing_rate"), expected)
     # activation strength is ignored
     torch.testing.assert_close(firing_rate_scores(X * 100, y), expected)
 
@@ -178,7 +219,26 @@ def test_correlation_scores_are_zero_for_constant_latents() -> None:
     assert correlation_scores(X, y).tolist() == [0.0, 0.0]
 
 
-def test_magnitude_outliers_mislead_mean_diff_but_not_auc_or_accuracy() -> None:
+@pytest.mark.parametrize(
+    "score_fn",
+    [
+        norm_mean_diff_scores,
+        raw_mean_diff_scores,
+        correlation_scores,
+        firing_rate_scores,
+        auc_scores,
+        accuracy_scores,
+    ],
+)
+def test_scores_treat_both_directions_alike(score_fn) -> None:
+    X, y = _sparse_activations()
+    scores = score_fn(X, y)
+    torch.testing.assert_close(scores, score_fn(X, 1 - y))
+    assert scores.shape == (X.shape[1],)
+    assert (scores >= 0).all()
+
+
+def test_magnitude_outliers_mislead_the_mean_difference_rules_only() -> None:
     n = 100
     y = torch.cat([torch.zeros(n), torch.ones(n)]).long()
     # latent 0 fires on every example of class 1 and never on class 0
@@ -188,225 +248,449 @@ def test_magnitude_outliers_mislead_mean_diff_but_not_auc_or_accuracy() -> None:
     spiky[n : n + 5] = 500.0
     X = torch.stack([clean, spiky], dim=1)
 
-    assert get_sorted_indices(X, y, "mean_diff")[0].item() == 1
-    assert get_sorted_indices(X, y, "raw_mean_diff")[0].item() == 1
-    for selection_method in (
+    assert select_latents(X, y, [1], "norm_mean_diff")[1].tolist() == [1]
+    assert select_latents(X, y, [1], "raw_mean_diff")[1].tolist() == [1]
+    for selection_method in ("correlation", "acc_beam", "auc_beam"):
+        assert select_latents(X, y, [1], selection_method)[1].tolist() == [0]
+    for score_fn in (firing_rate_scores, auc_scores, accuracy_scores):
+        assert select_latents(X, y, [1], rank_by(score_fn))[1].tolist() == [0]
+
+
+# ----------------------------------------------------------------------------
+# select_latents and the named methods
+# ----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2])
+@pytest.mark.parametrize("binarized", [False, True])
+def test_default_selection_reproduces_the_original_rule_exactly(
+    seed: int, binarized: bool
+) -> None:
+    X, y = _sparse_activations(n_samples=300, n_latents=200, seed=seed)
+    X_select = X != 0 if binarized else X
+    expected = _original_default_order(X_select, y)
+    ks = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]
+
+    selected = select_latents(X_select, y, ks)
+    assert list(selected) == ks
+    for k in ks:
+        assert torch.equal(selected[k], expected[:k])
+    named = select_latents(X_select, y, ks, "norm_mean_diff")
+    assert all(torch.equal(named[k], selected[k]) for k in ks)
+    assert torch.equal(get_sorted_indices(X_select, y), expected)
+    assert DEFAULT_SELECTION_METHOD == "norm_mean_diff"
+
+
+def test_selection_methods_are_the_five_documented_ones() -> None:
+    assert SELECTION_METHODS == (
+        "norm_mean_diff",
+        "raw_mean_diff",
         "correlation",
-        "firing_rate",
-        "auc",
-        "accuracy",
-        "forward",
-    ):
-        assert get_sorted_indices(X, y, selection_method)[0].item() == 0
+        "acc_beam",
+        "auc_beam",
+    )
 
 
 @pytest.mark.parametrize("selection_method", SELECTION_METHODS)
-def test_selection_scores_treat_both_directions_alike(selection_method) -> None:
+@pytest.mark.parametrize("binarized", [False, True])
+def test_named_methods_return_k_distinct_latents_for_every_k(
+    selection_method, binarized: bool
+) -> None:
+    X, y = _sparse_activations(n_samples=120, n_latents=30)
+    X_select = X != 0 if binarized else X
+    # 40 is more than the number of latents: every latent is selected
+    ks = [3, 1, 2, 5, 12, 30, 40]
+    selected = select_latents(X_select, y, ks, selection_method)
+    assert list(selected) == ks
+    for k in ks:
+        indices = selected[k]
+        assert indices.dtype == torch.long
+        assert indices.device == X.device
+        assert indices.shape == (min(k, 30),)
+        assert indices.unique().numel() == min(k, 30)
+        assert 0 <= int(indices.min()) and int(indices.max()) < 30
+    assert sorted(selected[40].tolist()) == list(range(30))
+    # the two informative latents are found by every method
+    assert set(selected[2].tolist()) == {0, 1}
+
+
+@pytest.mark.parametrize("selection_method", SELECTION_METHODS)
+def test_named_methods_use_what_they_are_given(selection_method) -> None:
+    """Binarized probing selects on the binarized activations."""
+    X, y = _sparse_activations(n_samples=150, n_latents=25)
+    on_binary = select_latents(X != 0, y, [1, 2, 6], selection_method)
+    on_binary_as_float = select_latents(
+        (X != 0).float(), y, [1, 2, 6], selection_method
+    )
+    for k in (1, 2, 6):
+        assert torch.equal(on_binary[k], on_binary_as_float[k])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("selection_method", SELECTION_METHODS)
+def test_named_methods_return_indices_on_the_device_of_the_activations(
+    selection_method,
+) -> None:
+    X, y = _sparse_activations(n_samples=200, n_latents=300)
+    ks = [1, 2, 4, 16, 70]
+    on_cpu = select_latents(X, y, ks, selection_method)
+    on_gpu = select_latents(X.cuda(), y.cuda(), ks, selection_method)
+    searched_on_gpu = select_latents(X, y, ks, selection_method, device="cuda")
+    for k in ks:
+        assert on_gpu[k].device.type == "cuda"
+        assert searched_on_gpu[k].device.type == "cpu"
+        for indices in (on_gpu[k], searched_on_gpu[k]):
+            assert indices.shape == (k,)
+            assert indices.unique().numel() == k
+        if selection_method in RANKING_METHODS:
+            # (float differences between devices may reorder near-ties far down)
+            assert on_gpu[k][:2].tolist() == on_cpu[k][:2].tolist()
+    assert set(on_gpu[2].tolist()) == set(on_cpu[2].tolist()) == {0, 1}
+
+
+def test_select_latents_rejects_unknown_methods_and_bad_ks() -> None:
     X, y = _sparse_activations()
-    scores = get_selection_scores(X, y, selection_method)
-    flipped = get_selection_scores(X, 1 - y, selection_method)
-    torch.testing.assert_close(scores, flipped)
-    assert scores.shape == (X.shape[1],)
-    assert (scores >= 0).all()
+    for removed in ("not-a-method", "mean_diff", "auc", "accuracy", "forward"):
+        with pytest.raises(ValueError, match="Invalid selection_method"):
+            select_latents(X, y, [1], removed)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="at least 1"):
+        select_latents(X, y, [0, 2])
 
 
-def test_get_selection_scores_accepts_a_callable() -> None:
+def test_get_sorted_indices_is_only_for_rankings() -> None:
+    X, y = _sparse_activations()
+    for selection_method in RANKING_METHODS:
+        order = get_sorted_indices(X, y, selection_method)
+        assert sorted(order.tolist()) == list(range(X.shape[1]))
+        assert torch.equal(order[:7], select_latents(X, y, [7], selection_method)[7])
+    with pytest.raises(ValueError, match="select_latents"):
+        get_sorted_indices(X, y, "acc_beam")
+
+
+def test_rank_by_takes_the_top_scores_and_is_nested() -> None:
     X, y = _sparse_activations()
 
     def prefer_last_latents(X: torch.Tensor, y: torch.Tensor) -> torch.Tensor:  # noqa: ARG001
         return torch.arange(X.shape[1], dtype=torch.float32)
 
-    scores = get_selection_scores(X, y, prefer_last_latents)
-    assert scores.tolist() == list(range(X.shape[1]))
-    indices = get_sorted_indices(X, y, prefer_last_latents)
-    assert indices[:3].tolist() == [X.shape[1] - 1, X.shape[1] - 2, X.shape[1] - 3]
-    assert selection_method_name(prefer_last_latents) == "prefer_last_latents"
+    select = rank_by(prefer_last_latents)
+    assert selection_method_name(select) == "prefer_last_latents"
+    assert selection_method_name(rank_by(prefer_last_latents, "mine")) == "mine"
+    selected = select(X, y, [1, 3, 10])
+    assert selected[3].tolist() == [X.shape[1] - 1, X.shape[1] - 2, X.shape[1] - 3]
+    assert selected[10][:3].tolist() == selected[3].tolist()
+    assert selected[3][:1].tolist() == selected[1].tolist()
+    for score_fn in (correlation_scores, auc_scores, accuracy_scores):
+        by_score = select_latents(X, y, [2, 5, 9], rank_by(score_fn))
+        assert by_score[9][:5].tolist() == by_score[5].tolist()
+        assert by_score[5][:2].tolist() == by_score[2].tolist()
 
 
-def test_get_selection_scores_rejects_unknown_methods() -> None:
+def test_rank_by_breaks_ties_by_latent_index_and_checks_the_scores() -> None:
     X, y = _sparse_activations()
-    with pytest.raises(ValueError, match="Invalid selection_method"):
-        get_selection_scores(X, y, "not-a-method")  # type: ignore[arg-type]
+
+    def all_equal(X: torch.Tensor, y: torch.Tensor) -> torch.Tensor:  # noqa: ARG001
+        return torch.zeros(X.shape[1])
+
+    def one_score(X: torch.Tensor, y: torch.Tensor) -> torch.Tensor:  # noqa: ARG001
+        return torch.zeros(1)
+
+    assert rank_by(all_equal)(X, y, [4])[4].tolist() == [0, 1, 2, 3]
+    with pytest.raises(ValueError, match="one score per latent"):
+        rank_by(one_score)(X, y, [4])
 
 
 def test_mean_diff_selection_fn_applies_a_custom_normalization() -> None:
     X, y = _sparse_activations()
 
-    def double(X: torch.Tensor) -> torch.Tensor:
-        return 2 * X
+    def only_latent_seven(X: torch.Tensor) -> torch.Tensor:
+        mask = torch.zeros(X.shape[1])
+        mask[7] = 1.0
+        return X * mask
 
-    selection_fn = mean_diff_selection_fn(double)
-    torch.testing.assert_close(selection_fn(X, y), 2 * mean_diff_scores(X, y))
-    torch.testing.assert_close(
-        mean_diff_selection_fn(mean_act_normalization)(X, y),
-        get_selection_scores(X, y, "mean_diff"),
+    custom = mean_diff_selection_fn(only_latent_seven)
+    assert selection_method_name(custom) == "custom_mean_diff"
+    assert select_latents(X, y, [1], custom)[1].tolist() == [7]
+    same_as_default = mean_diff_selection_fn(mean_act_normalization)
+    assert torch.equal(
+        select_latents(X, y, [10], same_as_default)[10],
+        select_latents(X, y, [10])[10],
     )
 
 
-def test_get_sorted_indices_defaults_to_mean_diff() -> None:
+# ----------------------------------------------------------------------------
+# custom selection functions
+# ----------------------------------------------------------------------------
+
+
+def test_a_custom_selection_fn_is_called_once_with_all_ks() -> None:
+    X, y = _sparse_activations(n_latents=30)
+    calls = []
+
+    def first_latents(
+        X_train: torch.Tensor, y_train: torch.Tensor, ks: list[int]
+    ) -> dict[int, torch.Tensor]:
+        calls.append((X_train, y_train, list(ks)))
+        return {k: torch.arange(k) for k in ks}
+
+    selected = select_latents(X, y, [8, 2, 2, 100, 30], first_latents)
+    assert len(calls) == 1
+    assert calls[0][0] is X and calls[0][1] is y
+    # distinct, ascending, and never more than the number of latents
+    assert calls[0][2] == [2, 8, 30]
+    assert list(selected) == [8, 2, 100, 30]
+    assert selected[8].tolist() == list(range(8))
+    assert selected[100].tolist() == list(range(30))
+    assert selection_method_name(first_latents) == "first_latents"
+
+
+def test_a_custom_selection_fn_may_return_lists_or_arrays() -> None:
     X, y = _sparse_activations()
-    assert (
-        get_sorted_indices(X, y).tolist()
-        == get_sorted_indices(X, y, "mean_diff").tolist()
-    )
+
+    def as_lists(X_train, y_train, ks):  # noqa: ARG001
+        return {k: list(range(k)) if k % 2 else np.arange(k) for k in ks}
+
+    selected = select_latents(X, y, [3, 4], as_lists)  # type: ignore[arg-type]
+    assert selected[3].tolist() == [0, 1, 2]
+    assert selected[4].tolist() == [0, 1, 2, 3]
+    assert selected[4].dtype == torch.long
 
 
 @pytest.mark.parametrize(
-    "selection_method", ["correlation", "firing_rate", "auc", "accuracy", "forward"]
+    ("returned", "message"),
+    [
+        (lambda ks: torch.arange(max(ks)), "must return a dict"),
+        (
+            lambda ks: {k: torch.arange(k) for k in ks[:-1]},
+            "returned no latents for k=5",
+        ),
+        (lambda ks: {k: torch.arange(k + 1) for k in ks}, "returned 3 latents for k=2"),
+        (
+            lambda ks: {k: torch.zeros(k, dtype=torch.long) for k in ks},
+            "same latent twice",
+        ),
+        (lambda ks: {k: torch.arange(k) + 28 for k in ks}, "outside 0..29"),
+        (lambda ks: {k: torch.arange(k) - 1 for k in ks}, "outside 0..29"),
+        (lambda ks: {k: torch.rand(k) for k in ks}, "1-D tensor of latent indices"),
+        (lambda ks: {k: torch.ones(k, dtype=torch.bool) for k in ks}, "1-D tensor"),
+        (lambda ks: {k: torch.arange(k).reshape(1, k) for k in ks}, "1-D tensor"),
+    ],
 )
-def test_get_sorted_indices_puts_the_informative_latents_first(
+def test_what_a_custom_selection_fn_returns_is_checked(returned, message: str) -> None:
+    X, y = _sparse_activations(n_latents=30)
+
+    def broken(X_train, y_train, ks):  # noqa: ARG001
+        return returned(ks)
+
+    with pytest.raises(ValueError, match=message) as error:
+        select_latents(X, y, [2, 5], broken)
+    assert "'broken'" in str(error.value)
+
+
+def test_selection_method_name() -> None:
+    def my_selection(X_train, y_train, ks):  # noqa: ARG001
+        return {k: torch.arange(k) for k in ks}
+
+    for selection_method in SELECTION_METHODS:
+        assert selection_method_name(selection_method) == selection_method
+    assert selection_method_name(my_selection) == "my_selection"
+    assert selection_method_name(beam_search) == "beam_search"
+
+    # a `name` attribute wins over `__name__`, and names what has no `__name__`
+    wider = partial(beam_search, beam_width=32)
+    with pytest.raises(ValueError, match="needs a name"):
+        selection_method_name(wider)
+    wider.name = "beam-w32"  # type: ignore[attr-defined]
+    assert selection_method_name(wider) == "beam-w32"
+    my_selection.name = "renamed"  # type: ignore[attr-defined]
+    assert selection_method_name(my_selection) == "renamed"
+
+    with pytest.raises(ValueError, match="needs a name"):
+        selection_method_name(lambda X, y, ks: {k: torch.arange(k) for k in ks})  # noqa: ARG005
+    my_selection.name = "has/slash"  # type: ignore[attr-defined]
+    with pytest.raises(ValueError, match="needs a name"):
+        selection_method_name(my_selection)
+    my_selection.name = "correlation"  # type: ignore[attr-defined]
+    with pytest.raises(ValueError, match="built-in"):
+        selection_method_name(my_selection)
+    with pytest.raises(ValueError, match="Invalid selection_method"):
+        selection_method_name("forward")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="Invalid selection_method"):
+        selection_method_name(3)  # type: ignore[arg-type]
+
+
+# ----------------------------------------------------------------------------
+# beam search
+# ----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("binarized", [False, True])
+def test_beam_search_at_k_1_is_the_exact_single_latent_rule(binarized: bool) -> None:
+    for seed in range(5):
+        X, y = _sparse_activations(n_samples=150, n_latents=40, seed=seed)
+        # no single latent stands out
+        X[:, 0] = X[:, 2]
+        X[:, 1] = X[:, 3]
+        X_select = X != 0 if binarized else X
+        by_accuracy = int(accuracy_scores(X_select, y).argmax())
+        by_auc = int(auc_scores(X_select, y).argmax())
+        assert select_latents(X_select, y, [1], "acc_beam")[1].tolist() == [by_accuracy]
+        assert select_latents(X_select, y, [1], "auc_beam")[1].tolist() == [by_auc]
+        # also when larger sets are searched in the same call
+        together = beam_search(X_select, y, [1, 2, 3], criterion="auc")
+        assert together[1].tolist() == [by_auc]
+
+
+@pytest.mark.parametrize("selection_method", ["acc_beam", "auc_beam"])
+def test_beam_search_beats_correlation_ranking_on_redundant_latents(
     selection_method,
 ) -> None:
-    X, y = _sparse_activations(n_samples=500)
-    indices = get_sorted_indices(X, y, selection_method)
-    assert set(indices[:2].tolist()) == {0, 1}
+    X, y = _redundant_task()
+    by_correlation = select_latents(X, y, [2, 3], "correlation")
+    by_beam = select_latents(X, y, [2, 3], selection_method)
 
-
-def _reference_forward_selection(
-    X: np.ndarray, y: np.ndarray, n_select: int
-) -> list[int]:
-    """Orthogonal matching pursuit on the centered labels with a full refit each step."""
-    Xs = X - X.mean(axis=0)
-    Xs = Xs / np.linalg.norm(Xs, axis=0)
-    target = y - y.mean()
-    residual = target.copy()
-    chosen: list[int] = []
-    for _ in range(n_select):
-        scores = np.abs(Xs.T @ residual)
-        scores[chosen] = -1
-        chosen.append(int(scores.argmax()))
-        coef, *_ = np.linalg.lstsq(Xs[:, chosen], target, rcond=None)
-        residual = target - Xs[:, chosen] @ coef
-    return chosen
-
-
-def test_forward_selection_matches_a_reference_implementation() -> None:
-    X, y = _sparse_activations(n_samples=300, n_latents=40)
-    expected = _reference_forward_selection(
-        X.numpy().astype(np.float64), y.numpy().astype(np.float64), n_select=10
-    )
-    order = forward_selection_order(X, y, n_select=10)
-    assert order[:10].tolist() == expected
-    assert get_sorted_indices(X, y, "forward", k_max=10)[:10].tolist() == expected
-
-
-def test_forward_selection_returns_every_latent_exactly_once() -> None:
-    X, y = _sparse_activations()
-    for n_select in (0, 1, 5, 1000):
-        order = forward_selection_order(X, y, n_select=n_select)
-        assert sorted(order.tolist()) == list(range(X.shape[1]))
-    order = forward_selection_order(X, y, n_select=5, pool_size=8)
-    assert sorted(order.tolist()) == list(range(X.shape[1]))
-
-
-def test_forward_selection_first_latent_is_the_most_correlated() -> None:
-    X, y = _sparse_activations()
+    # the two latents most correlated with the label carry the same information
+    assert set(by_correlation[2].tolist()) == {0, 1}
+    # the beam pairs one of them with the complementary latent
+    assert set(by_beam[2].tolist()) in ({0, 2}, {1, 2})
+    assert 2 in by_beam[3].tolist()
     assert (
-        get_sorted_indices(X, y, "forward")[0].item()
-        == get_sorted_indices(X, y, "correlation")[0].item()
+        _train_accuracy(X, y, by_beam[2])
+        > _train_accuracy(X, y, by_correlation[2]) + 0.1
     )
+    assert _train_accuracy(X, y, by_beam[2]) > 0.97
 
 
-def test_forward_selection_order_is_nested_in_the_number_of_steps() -> None:
-    X, y = _sparse_activations(n_samples=300, n_latents=40)
-    long_order = forward_selection_order(X, y, n_select=12)
-    for n_select in (1, 3, 7):
-        short_order = forward_selection_order(X, y, n_select=n_select)
-        assert short_order[:n_select].tolist() == long_order[:n_select].tolist()
-    assert (
-        get_sorted_indices(X, y, "forward", k_max=3)[:3].tolist()
-        == get_sorted_indices(X, y, "forward")[:3].tolist()
-    )
+def test_beam_search_pairs_are_the_best_of_all_pairs_under_the_probe() -> None:
+    X, y = _sparse_activations(n_samples=150, n_latents=24, seed=3)
+    X[:, 0] = X[:, 0] - 1.5 * y  # weaken the dominant latent
+    pos = y == 1
+    for criterion in ("accuracy", "auc"):
+        scorer = _ProbeBeam(X.double(), pos, criterion, 1.0, 1e8)  # type: ignore[arg-type]
+        all_pairs = torch.combinations(torch.arange(X.shape[1]), 2)
+        key, _ = scorer.score(all_pairs)
+        best = all_pairs[int(key.argmax())]
+        found = beam_search(X, y, [2], criterion=criterion)[2]  # type: ignore[arg-type]
+        assert sorted(found.tolist()) == sorted(best.tolist())
 
 
-def test_forward_selection_skips_redundant_latents() -> None:
-    generator = torch.Generator().manual_seed(0)
-    n = 400
-    part_a = torch.rand(n, generator=generator) < 0.5
-    part_b = torch.rand(n, generator=generator) < 0.3
-    y = (part_a | part_b).long()
-    noise = lambda: 0.01 * torch.rand(n, generator=generator)  # noqa: E731
-    # latents 0-2 are near-copies of the same detector, latent 3 covers the rest
-    X = torch.stack(
-        [
-            part_a.float() + noise(),
-            part_a.float() + noise(),
-            part_a.float() + noise(),
-            (part_b & ~part_a).float() + noise(),
-            torch.rand(n, generator=generator),
-        ],
-        dim=1,
-    )
-    # scoring latents one at a time picks two copies of the same detector
-    for selection_method in ("correlation", "auc", "accuracy"):
-        top2 = get_sorted_indices(X, y, selection_method)[:2].tolist()
-        assert set(top2) <= {0, 1, 2}
-    # forward selection picks one copy, then the complementary latent
-    top2 = get_sorted_indices(X, y, "forward", k_max=2)[:2].tolist()
-    assert top2[0] in {0, 1, 2}
-    assert top2[1] == 3
-
-
-def test_forward_selection_handles_duplicate_and_constant_latents() -> None:
+def test_beam_search_probe_matches_sklearn() -> None:
     X, y = _sparse_activations(n_samples=120, n_latents=6)
-    X = torch.cat([X, X[:, :1], torch.zeros(120, 2), torch.ones(120, 1)], dim=1)
-    order = forward_selection_order(X, y, n_select=10)
-    assert sorted(order.tolist()) == list(range(X.shape[1]))
-    # the exact duplicate of latent 0 (index 6) is never selected before the others run out
-    first_six = order[:6].tolist()
-    assert not ({0, 6} <= set(first_six))
-
-
-def test_forward_selection_stops_when_the_labels_are_fit_exactly() -> None:
-    y = torch.tensor([0, 0, 0, 1, 1, 1])
-    X = torch.zeros(6, 5)
-    X[:, 0] = y.float()  # perfectly predictive
-    X[:, 1] = torch.tensor([1.0, 0.0, 1.0, 0.0, 1.0, 0.0])
-    X[:, 2] = torch.tensor([0.3, 0.1, 0.9, 0.2, 0.4, 0.8])
-    order = forward_selection_order(X, y, n_select=5)
-    assert order[0].item() == 0
-    # after the exact fit the rest follow in order of correlation with the label
-    by_correlation = get_sorted_indices(X, y, "correlation").tolist()
-    assert order[1:].tolist() == [i for i in by_correlation if i != 0]
-
-
-def test_forward_selection_with_a_single_class_falls_back_to_correlation_order() -> (
-    None
-):
-    X, _ = _sparse_activations()
-    y = torch.ones(X.shape[0], dtype=torch.long)
-    order = forward_selection_order(X, y)
-    assert order.tolist() == get_sorted_indices(X, y, "correlation").tolist()
-
-
-def test_forward_selection_works_on_binarized_activations() -> None:
-    X, y = _sparse_activations(n_samples=300, n_latents=40)
-    X_binary = X != 0
-    expected = _reference_forward_selection(
-        X_binary.numpy().astype(np.float64), y.numpy().astype(np.float64), n_select=6
+    A = torch.cat([X.double(), torch.ones(X.shape[0], 1, dtype=torch.float64)], dim=1)
+    theta, logits = _fit_logistic(A[None], (y == 1).double(), C=1.0)
+    reference = LogisticRegression(C=1.0, tol=1e-10, max_iter=10_000).fit(
+        X.numpy().astype(np.float64), y.numpy()
     )
-    assert forward_selection_order(X_binary, y, n_select=6)[:6].tolist() == expected
+    np.testing.assert_allclose(theta[0, :-1].numpy(), reference.coef_[0], atol=1e-4)
+    np.testing.assert_allclose(theta[0, -1].item(), reference.intercept_[0], atol=1e-4)
+    np.testing.assert_allclose(
+        logits[0].numpy(),
+        reference.decision_function(X.numpy().astype(np.float64)),
+        atol=1e-3,
+    )
 
 
-def test_forward_selection_default_chooses_at_most_32_latents_greedily() -> None:
-    X, y = _sparse_activations(n_samples=400, n_latents=80, seed=3)
-    order = get_sorted_indices(X, y, "forward", k_max=64)
-    assert sorted(order.tolist()) == list(range(80))
-    greedy = order[:32].tolist()
-    assert greedy == forward_selection_order(X, y, n_select=32)[:32].tolist()
-    # past the greedy steps, latents follow in order of correlation with the label
-    by_correlation = get_sorted_indices(X, y, "correlation").tolist()
-    assert order[32:].tolist() == [i for i in by_correlation if i not in set(greedy)]
-    # asking for more latents does not change the order
-    assert get_sorted_indices(X, y, "forward", k_max=512).tolist() == order.tolist()
-    assert get_sorted_indices(X, y, "forward").tolist() == order.tolist()
+@pytest.mark.parametrize("selection_method", ["acc_beam", "auc_beam"])
+def test_beam_search_is_deterministic_and_ignores_the_random_seed(
+    selection_method,
+) -> None:
+    X, y = _sparse_activations(n_samples=150, n_latents=60, seed=5)
+    ks = [1, 2, 3, 6, 10]
+    torch.manual_seed(0)
+    first = select_latents(X, y, ks, selection_method)
+    torch.manual_seed(123)
+    second = select_latents(X, y, ks, selection_method)
+    for k in ks:
+        assert torch.equal(first[k], second[k])
+    # the set for one k does not depend on which other values of k are asked for
+    alone = select_latents(X, y, [6], selection_method)
+    assert torch.equal(alone[6], first[6])
 
 
-def test_get_selection_scores_for_forward_reproduce_its_order() -> None:
-    X, y = _sparse_activations()
-    scores = get_selection_scores(X, y, "forward", k_max=8)
-    order = torch.argsort(scores, descending=True).tolist()
-    assert order == forward_selection_order(X, y, n_select=8).tolist()
+def test_beam_search_extends_in_correlation_order_beyond_the_largest_beam() -> None:
+    X, y = _sparse_activations(n_samples=200, n_latents=40, seed=2)
+    by_correlation = torch.argsort(
+        correlation_scores(X, y), descending=True, stable=True
+    )
+    selected = beam_search(X, y, [4, 6, 11, 40], max_beam_size=4)
+    base = selected[4]
+    rest = [i for i in by_correlation.tolist() if i not in set(base.tolist())]
+    for k in (6, 11, 40):
+        assert selected[k][:4].tolist() == base.tolist()
+        assert selected[k][4:].tolist() == rest[: k - 4]
+    # the default searches sets of up to 64 latents, returned in index order
+    searched = beam_search(X, y, [11])[11]
+    assert torch.equal(searched.sort().values, searched)
+
+
+def test_beam_search_handles_small_pools_few_rows_and_constant_latents() -> None:
+    X, y = _sparse_activations(n_samples=12, n_latents=40, seed=1)
+    X[:, 5] = 0.0  # never active
+    X[:, 6] = 3.0  # always the same
+    assert 0 < int(y.sum()) < 12
+    ks = [1, 2, 3, 8, 11, 12, 20, 40]
+    for criterion in ("accuracy", "auc"):
+        # the default pool (4,096) is larger than the number of latents; more latents
+        # are asked for than there are rows
+        selected = beam_search(X, y, ks, criterion=criterion)  # type: ignore[arg-type]
+        for k in ks:
+            assert selected[k].shape == (k,)
+            assert selected[k].unique().numel() == k
+        assert not {5, 6} & set(selected[8].tolist())
+        # tiny pools: the search stops when the pool is used up
+        tiny = beam_search(
+            X,
+            y,
+            [2, 5, 9],
+            criterion=criterion,
+            pool_size=6,
+            late_pool_size=2,  # type: ignore[arg-type]
+        )
+        assert [tiny[k].unique().numel() for k in (2, 5, 9)] == [2, 5, 9]
+    one_latent = beam_search(X[:, :1], y, [1])
+    assert one_latent[1].tolist() == [0]
+    with pytest.raises(ValueError, match="between 1 and the number of latents"):
+        beam_search(X, y, [41])
+    with pytest.raises(ValueError, match="criterion"):
+        beam_search(X, y, [2], criterion="f1")  # type: ignore[arg-type]
+
+
+def test_beam_search_with_a_single_class_falls_back_to_correlation_order() -> None:
+    X, _ = _sparse_activations(n_latents=10)
+    y = torch.ones(X.shape[0], dtype=torch.long)
+    selected = beam_search(X, y, [1, 3])
+    assert selected[3].tolist() == [0, 1, 2]
+    assert selected[1].tolist() == [0]
+
+
+def test_beam_search_late_pool_restricts_later_proposals() -> None:
+    X, y = _sparse_activations(n_samples=200, n_latents=50, seed=4)
+    by_correlation = torch.argsort(
+        correlation_scores(X, y), descending=True, stable=True
+    )
+    late_pool = set(by_correlation[:6].tolist())
+    selected = beam_search(
+        X, y, [2, 5], pool_size=50, late_pool_size=6, late_pool_after=2
+    )
+    # latents added after the second come from the 6 most correlated
+    assert len(set(selected[5].tolist()) - late_pool) <= 2
+
+
+# ----------------------------------------------------------------------------
+# validation and result files
+# ----------------------------------------------------------------------------
+
+
+def test_leak_free_validation_defaults_to_on_except_for_the_default_method() -> None:
+    def custom(X_train, y_train, ks):  # noqa: ARG001
+        return {k: torch.arange(k) for k in ks}
+
+    for selection_method in (*SELECTION_METHODS, custom):
+        assert uses_leak_free_validation(selection_method, True) is True
+        assert uses_leak_free_validation(selection_method, False) is False
+        expected = selection_method != "norm_mean_diff"
+        assert uses_leak_free_validation(selection_method, None) is expected
+        assert uses_leak_free_validation(selection_method) is expected
 
 
 def test_get_save_metrics_path_keeps_default_names_and_separates_other_methods(
@@ -419,24 +703,37 @@ def test_get_save_metrics_path_keeps_default_names_and_separates_other_methods(
         model_name="gpt2",
         sae_results_path=tmp_path,
     )
-    default = get_save_metrics_path(**common)  # type: ignore[arg-type]
-    mean_diff = get_save_metrics_path(**common, selection_method="mean_diff")  # type: ignore[arg-type]
-    auc = get_save_metrics_path(**common, selection_method="auc")  # type: ignore[arg-type]
-    auc_binarized = get_save_metrics_path(
-        **common,  # type: ignore[arg-type]
-        selection_method="auc",
-        binarize=True,
-    )
-    accuracy = get_save_metrics_path(**common, selection_method="accuracy")  # type: ignore[arg-type]
 
-    assert default == mean_diff
-    assert default.name == "ds_hook_l1.json"
-    assert auc.name == "ds_hook_l1_sel-auc.json"
-    assert auc_binarized.name == "ds_hook_l1_binarized_sel-auc.json"
-    assert accuracy.name == "ds_hook_l1_sel-accuracy.json"
-    assert len({default, auc, auc_binarized, accuracy}) == 4
-    custom = get_save_metrics_path(
-        **common,  # type: ignore[arg-type]
-        selection_method=mean_diff_selection_fn(mean_act_normalization),
+    def name(**kwargs) -> str:
+        return get_save_metrics_path(**common, **kwargs).name  # type: ignore[arg-type]
+
+    assert name() == "ds_hook_l1.json"
+    assert name(selection_method="norm_mean_diff") == "ds_hook_l1.json"
+    assert name(binarize=True) == "ds_hook_l1_binarized.json"
+    for selection_method in SELECTION_METHODS[1:]:
+        assert name(selection_method=selection_method) == (
+            f"ds_hook_l1_sel-{selection_method}.json"
+        )
+    assert name(selection_method="auc_beam", binarize=True) == (
+        "ds_hook_l1_binarized_sel-auc_beam.json"
     )
-    assert custom.name == "ds_hook_l1_sel-custom_mean_diff.json"
+    custom = mean_diff_selection_fn(mean_act_normalization)
+    assert name(selection_method=custom) == "ds_hook_l1_sel-custom_mean_diff.json"
+
+    # a validation that is not the method's default gets its own file
+    assert name(leak_free_validation=False) == "ds_hook_l1.json"
+    assert name(leak_free_validation=True) == "ds_hook_l1_leakfree.json"
+    assert name(selection_method="acc_beam", leak_free_validation=True) == (
+        "ds_hook_l1_sel-acc_beam.json"
+    )
+    assert name(selection_method="acc_beam", leak_free_validation=False) == (
+        "ds_hook_l1_sel-acc_beam_origval.json"
+    )
+    assert name(selection_method=custom, leak_free_validation=False) == (
+        "ds_hook_l1_sel-custom_mean_diff_origval.json"
+    )
+
+    with pytest.raises(ValueError, match="needs a name"):
+        name(selection_method=lambda X, y, ks: {k: torch.arange(k) for k in ks})  # noqa: ARG005
+    with pytest.raises(ValueError, match="Invalid selection_method"):
+        name(selection_method="forward")
