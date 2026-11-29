@@ -14,6 +14,7 @@ from sae_probes.constants import RegType, Setting
 from sae_probes.generate_sae_activations import generate_sae_activations
 from sae_probes.latent_selection import (
     SelectionMethod,
+    beam_search,
     correlation_scores,
     mean_diff_selection_fn,
     select_latents,
@@ -1240,3 +1241,39 @@ def test_train_k_sparse_probes_with_few_rows_and_binarized_inputs(
     assert probe_calls[0]["X_train"].dtype == torch.bool
     torch.testing.assert_close(fold[0], X_train[:160][:, in_split] != 0)
     torch.testing.assert_close(fold[1], X_train[160:][:, in_split] != 0)
+
+
+def test_leak_free_validation_limits_the_beam_by_the_rows_of_each_split(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    X_train, y_train, X_test, y_test = _probe_task(300)
+    probe_calls = []
+
+    def capture_probe_inputs(**kwargs):
+        probe_calls.append(kwargs)
+        return find_best_reg(**kwargs)
+
+    monkeypatch.setattr(run_sae_evals_module, "find_best_reg", capture_probe_inputs)
+    k = 14
+    (result,) = train_k_sparse_probes(
+        X_train, y_train, X_test, y_test, [k], "l2", "acc_beam"
+    )
+
+    # 150 training rows per class: up to 15 latents are searched, so all 14 are
+    searched = beam_search(X_train, y_train, [k], rows_per_searched_latent=None)[k]
+    assert result.indices == searched.tolist()
+
+    # validation holds out the last 60 rows. The 240 rows the selection is given
+    # there have 120 per class: 12 latents are searched, and 2 follow in order of
+    # correlation with the labels of those rows
+    X_inner, y_inner = X_train[:240], y_train[:240]
+    searched_inner = beam_search(X_inner, y_inner, [12], rows_per_searched_latent=None)
+    base = searched_inner[12].tolist()
+    by_correlation = torch.argsort(
+        correlation_scores(X_inner, y_inner), descending=True, stable=True
+    )
+    rest = [i for i in by_correlation.tolist() if i not in set(base)]
+    in_split = base + rest[:2]
+    (fold,) = probe_calls[0]["cv_fold_inputs"]
+    torch.testing.assert_close(fold[0], X_inner[:, in_split])
+    torch.testing.assert_close(fold[1], X_train[240:][:, in_split])

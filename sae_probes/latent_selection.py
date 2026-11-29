@@ -24,7 +24,9 @@ Named methods:
 - ``acc_beam`` / ``auc_beam``: search for the set of k latents on which a probe has the
   best training accuracy / training AUC (see `beam_search`). The three rankings score
   every latent on its own, so their k best latents are often redundant (several
-  latents that fire on the same examples); the beams score whole sets.
+  latents that fire on the same examples); the beams score whole sets. With few
+  training rows in the smaller class they search for only a few latents and take the
+  rest in order of correlation.
 
 A custom method is any callable ``select(X_train, y_train, ks) -> {k: indices}``.
 
@@ -246,6 +248,7 @@ def beam_search(
     late_pool_after: int = 8,
     n_pairs: int = 2048,
     max_beam_size: int = 64,
+    rows_per_searched_latent: int | None = 10,
     C: float = 1.0,
     device: str | torch.device | None = None,
     max_batch_elements: float = 1.2e8,
@@ -270,6 +273,17 @@ def beam_search(
       large pool for longer overfits). The sets for different k are not nested.
     - k > `max_beam_size`: the largest beam set, extended with the remaining latents
       in order of correlation with the label.
+
+    With few training rows a search over many latents fits noise, and the sets it
+    finds test worse than the most correlated latents. So the search chooses at most
+    max(1, n_minority // `rows_per_searched_latent`) latents, where n_minority is the
+    number of rows of the smaller class in `y_train` (None: no such limit). With the
+    default of 10, sets of up to 64 latents are only searched with 640 or more rows
+    in the smaller class, and 1,024 balanced rows give searched sets of up to 51. A
+    larger k gets the searched set at the limit, extended in order of correlation as
+    above (the limit that applies is the smaller of this one and `max_beam_size`).
+    k = 1 is always the exact single-latent rule. The limit depends on the rows this
+    call is given, so it is lower for a selection inside a validation split.
 
     The probe that scores candidate sets is an L2-regularized logistic regression
     (strength `C`, as in scikit-learn) fitted by Newton's method in torch, on the
@@ -308,7 +322,11 @@ def beam_search(
         return {k: by_correlation[:k].to(out_device) for k in ks}
 
     pool = by_correlation[:pool_size]
-    largest = min(max(ks), max_beam_size, pool.numel())
+    n_minority = min(n_pos, pos.numel() - n_pos)
+    max_searched = _max_searched_latents(
+        n_minority, rows_per_searched_latent, max_beam_size
+    )
+    largest = min(max(ks), max_searched, pool.numel())
     sets: dict[int, torch.Tensor] = {}
     if 1 in ks or largest < 2:
         single = (
@@ -334,6 +352,23 @@ def beam_search(
             if k > largest:
                 sets[k] = torch.cat([base, rest[: k - largest]])
     return {k: sets[k].to(out_device) for k in ks}
+
+
+def _max_searched_latents(
+    n_minority: int, rows_per_searched_latent: int | None, max_beam_size: int
+) -> int:
+    """
+    The largest set `beam_search` searches for: `max_beam_size`, and with a limit on
+    the rows per searched latent no more than max(1, n_minority // that many rows).
+    """
+    if rows_per_searched_latent is None:
+        return max_beam_size
+    if rows_per_searched_latent < 1:
+        raise ValueError(
+            "rows_per_searched_latent must be at least 1 (or None for no limit), got "
+            f"{rows_per_searched_latent}"
+        )
+    return min(max_beam_size, max(1, n_minority // int(rows_per_searched_latent)))
 
 
 class _ProbeBeam:

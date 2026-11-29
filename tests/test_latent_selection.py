@@ -1,4 +1,5 @@
 from functools import partial
+from itertools import product
 
 import numpy as np
 import pytest
@@ -11,6 +12,7 @@ from sae_probes.latent_selection import (
     RANKING_METHODS,
     SELECTION_METHODS,
     _fit_logistic,
+    _max_searched_latents,
     _ProbeBeam,
     accuracy_scores,
     auc_scores,
@@ -618,8 +620,9 @@ def test_beam_search_extends_in_correlation_order_beyond_the_largest_beam() -> N
     for k in (6, 11, 40):
         assert selected[k][:4].tolist() == base.tolist()
         assert selected[k][4:].tolist() == rest[: k - 4]
-    # the default searches sets of up to 64 latents, returned in index order
-    searched = beam_search(X, y, [11])[11]
+    # without a limit from the number of rows, sets of up to 64 latents are searched
+    # and returned in index order
+    searched = beam_search(X, y, [11], rows_per_searched_latent=None)[11]
     assert torch.equal(searched.sort().values, searched)
 
 
@@ -629,10 +632,17 @@ def test_beam_search_handles_small_pools_few_rows_and_constant_latents() -> None
     X[:, 6] = 3.0  # always the same
     assert 0 < int(y.sum()) < 12
     ks = [1, 2, 3, 8, 11, 12, 20, 40]
-    for criterion in ("accuracy", "auc"):
+    # with and without the limit on searched latents that so few rows give (1 here)
+    for criterion, rows in product(("accuracy", "auc"), (None, 10)):
         # the default pool (4,096) is larger than the number of latents; more latents
         # are asked for than there are rows
-        selected = beam_search(X, y, ks, criterion=criterion)  # type: ignore[arg-type]
+        selected = beam_search(
+            X,
+            y,
+            ks,
+            criterion=criterion,  # type: ignore[arg-type]
+            rows_per_searched_latent=rows,
+        )
         for k in ks:
             assert selected[k].shape == (k,)
             assert selected[k].unique().numel() == k
@@ -642,9 +652,10 @@ def test_beam_search_handles_small_pools_few_rows_and_constant_latents() -> None
             X,
             y,
             [2, 5, 9],
-            criterion=criterion,
+            criterion=criterion,  # type: ignore[arg-type]
             pool_size=6,
-            late_pool_size=2,  # type: ignore[arg-type]
+            late_pool_size=2,
+            rows_per_searched_latent=rows,
         )
         assert [tiny[k].unique().numel() for k in (2, 5, 9)] == [2, 5, 9]
     one_latent = beam_search(X[:, :1], y, [1])
@@ -737,3 +748,122 @@ def test_get_save_metrics_path_keeps_default_names_and_separates_other_methods(
         name(selection_method=lambda X, y, ks: {k: torch.arange(k) for k in ks})  # noqa: ARG005
     with pytest.raises(ValueError, match="Invalid selection_method"):
         name(selection_method="forward")
+
+
+# ----------------------------------------------------------------------------
+# beam search: fewer searched latents with few rows in the smaller class
+# ----------------------------------------------------------------------------
+
+
+def _task_with_class_sizes(
+    n_pos: int, n_neg: int, n_latents: int = 30, seed: int = 0
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Sparse activations (positives first) where ten latents each carry a little of the label."""
+    generator = torch.Generator().manual_seed(seed)
+    n = n_pos + n_neg
+    y = torch.cat([torch.ones(n_pos), torch.zeros(n_neg)]).long()
+    X = torch.rand(n, n_latents, generator=generator)
+    X = X * (torch.rand(n, n_latents, generator=generator) < 0.4)
+    boost = torch.linspace(0.6, 0.1, 10) * torch.rand(n, 10, generator=generator)
+    X[:, :10] = X[:, :10] + boost * y[:, None]
+    return X, y
+
+
+def _correlation_order(X: torch.Tensor, y: torch.Tensor) -> list[int]:
+    scores = correlation_scores(X, y)
+    return torch.argsort(scores, descending=True, stable=True).tolist()
+
+
+def test_max_searched_latents() -> None:
+    # at most one searched latent for every 10 rows of the smaller class, at least 1
+    expected = {0: 1, 5: 1, 10: 1, 19: 1, 20: 2, 99: 9, 512: 51, 639: 63, 640: 64}
+    for n_minority, limit in expected.items():
+        assert _max_searched_latents(n_minority, 10, 64) == limit
+    # and never more than the largest beam
+    assert _max_searched_latents(5000, 10, 64) == 64
+    assert _max_searched_latents(5000, 10, 8) == 8
+    assert _max_searched_latents(99, 5, 64) == 19
+    assert _max_searched_latents(99, 1, 64) == 64
+    assert _max_searched_latents(3, None, 64) == 64
+    with pytest.raises(ValueError, match="rows_per_searched_latent"):
+        _max_searched_latents(100, 0, 64)
+
+
+@pytest.mark.parametrize("criterion", ["accuracy", "auc"])
+@pytest.mark.parametrize(
+    ("n_pos", "n_neg", "limit"),
+    [(30, 200, 3), (120, 45, 4), (200, 12, 1), (4, 6, 1)],
+)
+def test_beam_search_searches_fewer_latents_when_the_smaller_class_is_small(
+    criterion, n_pos: int, n_neg: int, limit: int
+) -> None:
+    X, y = _task_with_class_sizes(n_pos, n_neg)
+    ks = [1, 2, 3, 4, 5, 9, 30]
+    limited = beam_search(X, y, ks, criterion=criterion)
+    unlimited = beam_search(
+        X, y, ks, criterion=criterion, rows_per_searched_latent=None
+    )
+
+    base = limited[limit]
+    rest = [i for i in _correlation_order(X, y) if i not in set(base.tolist())]
+    for k in ks:
+        if k <= limit:
+            # up to the limit, the searched sets
+            assert torch.equal(limited[k], unlimited[k])
+        else:
+            # beyond it, the searched set at the limit and then the most correlated
+            assert limited[k][:limit].tolist() == base.tolist()
+            assert limited[k][limit:].tolist() == rest[: k - limit]
+    # k = 1 is the exact single-latent rule whatever the limit
+    single = accuracy_scores(X, y) if criterion == "accuracy" else auc_scores(X, y)
+    assert limited[1].tolist() == [int(single.argmax())]
+    # the named methods use the default limit
+    named = select_latents(
+        X, y, ks, "acc_beam" if criterion == "accuracy" else "auc_beam"
+    )
+    assert all(torch.equal(named[k], limited[k]) for k in ks)
+
+
+def test_beam_search_limit_combines_with_the_largest_beam_and_can_be_changed() -> None:
+    X, y = _task_with_class_sizes(60, 60)
+    order = _correlation_order(X, y)
+    unlimited = beam_search(X, y, [2, 3, 6, 12], rows_per_searched_latent=None)
+    # 60 rows in the smaller class: 6 searched latents by default
+    default = beam_search(X, y, [6, 12])
+    assert torch.equal(default[6], unlimited[6])
+    assert default[12][:6].tolist() == unlimited[6].tolist()
+    # 20 rows per searched latent: 3; the smaller of that and a largest beam of 2: 2
+    for kwargs, limit in (
+        (dict(rows_per_searched_latent=20), 3),
+        (dict(rows_per_searched_latent=20, max_beam_size=2), 2),
+        (dict(rows_per_searched_latent=5, max_beam_size=3), 3),
+    ):
+        selected = beam_search(X, y, [12], **kwargs)[12]  # type: ignore[arg-type]
+        base = unlimited[limit].tolist()
+        rest = [i for i in order if i not in set(base)]
+        assert selected.tolist() == base + rest[: 12 - limit]
+    # 5 rows per searched latent: 12, so all 12 are searched
+    assert torch.equal(
+        beam_search(X, y, [12], rows_per_searched_latent=5)[12], unlimited[12]
+    )
+    with pytest.raises(ValueError, match="rows_per_searched_latent"):
+        beam_search(X, y, [2], rows_per_searched_latent=0)
+
+
+def test_default_limit_changes_nothing_up_to_51_latents_at_1024_balanced_rows() -> None:
+    X, y = _task_with_class_sizes(512, 512, n_latents=80)
+    ks = [1, 2, 3, 8, 20, 51, 52, 64, 70]
+    # (a narrow beam keeps this fast; the limit does not depend on the width)
+    default = beam_search(X, y, ks, beam_width=4, n_extensions=8)
+    unlimited = beam_search(
+        X, y, ks, beam_width=4, n_extensions=8, rows_per_searched_latent=None
+    )
+    for k in (1, 2, 3, 8, 20, 51):
+        assert torch.equal(default[k], unlimited[k])
+    base = default[51].tolist()
+    rest = [i for i in _correlation_order(X, y) if i not in set(base)]
+    for k in (52, 64, 70):
+        assert default[k].tolist() == base + rest[: k - 51]
+    # without the limit, 64 latents are searched (and returned in index order)
+    assert torch.equal(unlimited[64].sort().values, unlimited[64])
+    assert unlimited[70][:64].tolist() == unlimited[64].tolist()
