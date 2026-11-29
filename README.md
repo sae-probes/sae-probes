@@ -44,7 +44,7 @@ run_sae_evals(
   model_cache_path="/path/to/saved/activations",
   ks=[1, 16],
   # how the k latents of each probe are chosen; see "Choosing which latents to probe"
-  selection_method="forward",
+  selection_method="norm_mean_diff",  # the default
 )
 ```
 
@@ -52,30 +52,44 @@ The sparse probing results for each dataset will be saved to `results_path` as a
 
 #### Choosing which latents to probe
 
-A k-sparse probe is trained on the k SAE latents that best separate the two classes on the training set. The `selection_method` argument of `run_sae_evals` controls how those latents are chosen.
+A k-sparse probe is trained on k SAE latents that are chosen on the training set. The `selection_method` argument of `run_sae_evals` controls how they are chosen:
 
-**Which method to use.** No method is best everywhere. On the SAEs we have tried (Gemma-2-2b layer 12, `k` up to 64):
+- `"norm_mean_diff"` (default): rank latents by the absolute difference between the class means of their activation, after dividing each latent by its mean nonzero activation, and take the top k. This is the method from the original paper and what published results use, so use it to compare with them. It depends on activation magnitudes: a latent that fires on both classes but fires very strongly on a few examples of one class can outrank a latent that fires on only one class.
+- `"raw_mean_diff"`: the same without the normalization. This is the rule SAEBench's sparse probing uses; use it to compare with SAEBench.
+- `"correlation"`: rank latents by the absolute correlation between their activation and the label. This is the mean difference divided by the latent's standard deviation, so it is much less affected by a few very large activations. Use it when you want a ranking that is cheap and does not depend on the scale of each latent.
+- `"acc_beam"`: search for the set of k latents on which a probe has the best training accuracy. The three rankings above score each latent on its own, so their k best latents are often redundant (several latents that fire on the same examples); the search scores whole sets. Use it when you want the most accurate k-sparse probe the SAE allows and report test accuracy.
+- `"auc_beam"`: the same search for the best training AUC. Use it when you report AUC.
+- a function `select(X_train, y_train, ks) -> {k: indices}` of your own (see below).
 
-- for `k=1`, `"accuracy"` is the most accurate, with `"auc"`, `"correlation"` and `"forward"` within about 0.002 of it and `"mean_diff"` about 0.007 behind;
-- for `k` from 2 to 64, `"forward"` is the most accurate on nearly every SAE, by about 0.005 to 0.01 for `k` from 4 to 16;
-- for larger `k` all methods are within about 0.001 of each other (`"forward"` only chooses its first 32 latents greedily, so it matches `"correlation"` there).
+**How the two searches work.** For `k=1` they take the latent with the best single-threshold training accuracy (`"acc_beam"`) or the best AUC (`"auc_beam"`). For `k=2` they consider every pair among the 4,096 latents most correlated with the label. For `k` from 3 to 64 they run a beam search: 16 candidate sets are kept, and each is extended by the latents that most improve a least-squares fit of the label. Candidate sets are scored by a logistic-regression probe on the training rows. For `k` above 64, the 64 latents found are extended with the remaining latents in order of correlation. There is nothing to tune, and no random numbers are involved.
 
-We suggest `"forward"` as a general-purpose choice for new work, and `"accuracy"` if you only care about `k=1`. The default is still `"mean_diff"`, the method from the original paper, so that results stay comparable with published numbers; pass `selection_method` explicitly, and report which method you used. The available methods are:
+**What to expect.** On eight SAEs for Gemma-2-2b layer 12 (16k to 262k latents, the 113 datasets), compared with taking the k latents with the best individual training accuracy, `"acc_beam"` raised mean test accuracy by 0.013 at `k=2`, 0.014 at `k=4`, 0.013 at `k=8`, 0.012 at `k=16`, 0.009 at `k=32` and 0.005 at `k=64`. At `k=1` it is 0.002 more accurate than the latent most correlated with the label. In an earlier version of the search (up to `k=16`), searching for AUC instead of accuracy raised test AUC by about 0.012 at `k=2`, 0.010 to 0.012 at `k=4` and 0.005 to 0.008 at `k=16`, and lowered test accuracy by 0.006 at `k=2` and 0.002 at `k=4`. *[PLACEHOLDER, to be replaced before merging: how the searches behave on small or very unbalanced training sets (the `scarcity` and `imbalance` settings) is still being measured.]*
 
-- `"mean_diff"` (default): the absolute difference between the class means of each latent's activation, after dividing by the latent's mean nonzero activation. This is the method from the original paper, and is what published results use. It depends on activation magnitudes, so a latent that fires on both classes but fires very strongly on a few examples of one class can outrank a latent that fires on only one class.
-- `"raw_mean_diff"`: the same without the normalization.
-- `"correlation"`: the absolute correlation between each latent's activation and the label. This is the mean difference divided by the latent's standard deviation (it gives the same ranking as Cohen's d), so it is much less affected by a few very large activations.
-- `"firing_rate"`: the absolute difference between the fraction of each class on which the latent is active, ignoring how strongly it fires.
-- `"auc"`: the ROC AUC of each latent's activation on the training set. This depends only on the ranking of a latent's activations, not their scale.
-- `"accuracy"`: the best training accuracy of a single threshold on each latent's activation. A 1-sparse probe is a single threshold on one latent, so this directly picks the best latent for `k=1`.
-- `"forward"`: forward stepwise selection. The methods above score each latent on its own, so the k best latents are often redundant. This instead adds one latent at a time, each time taking the latent most correlated with what a linear fit on the latents chosen so far leaves unexplained (the first 32 latents are chosen this way, from the 256 latents most correlated with the label; later latents follow in order of correlation). At `k=1` it selects the same latent as `"correlation"`.
-- a function taking `(X_train, y_train)` and returning one score per latent, where larger scores are selected first.
+**The searches want a GPU.** They run on the `device` passed to `run_sae_evals`. One selection for every dataset and every `k` up to 64 takes about 75 seconds per SAE on a GPU, and about 3 hours on one CPU thread (1 hour up to `k=32`). With leak-free validation (next paragraph), which is the default for the searches, each dataset needs a second selection, so expect about twice that.
 
-Results for a non-default `selection_method` are saved with a `_sel-<method>` suffix (e.g. `..._l1_sel-forward.json`), so they never overwrite or get mistaken for results from the default method. Each result also records the `selection_method` used.
+**Leak-free validation.** The probe's regularization strength is chosen on held-out training rows. Originally the latents were selected on all training rows first, so the held-out rows had already influenced which latents the probe sees: the validation score (`val_auc`) is too optimistic and the chosen regularization can be too weak, more so the more the selection method fits the training set. With leak-free validation the selection is repeated inside each validation split, on the rows the probe is fitted on (the final probe still uses the latents selected on all training rows). It is on for every `selection_method` except the default `"norm_mean_diff"`, which keeps the original validation so that existing results reproduce exactly; pass `leak_free_validation=True` to turn it on there too, or `leak_free_validation=False` to get the original validation with any method (for comparison with older results).
 
-When `binarize=True`, latents are ranked on the binarized activations that the probe is trained on, whichever method is used. (Versions up to 0.4.2 ranked latents on the continuous activations and binarized afterwards, which often selected latents that separate the classes by activation strength but fire on both.)
+**Your own selection function.** Pass a function that takes the training activations (`n_samples x n_latents`), the training labels and the list of probe sizes, and returns the indices of the chosen latents for each size:
 
-The `mean_diff_normalization` argument is deprecated in favor of `selection_method`: `"mean"` is `selection_method="mean_diff"`, `"none"` is `selection_method="raw_mean_diff"`, and a custom normalization function can be passed as `selection_method=mean_diff_selection_fn(normalize_fn)` (from `sae_probes.latent_selection`).
+```python
+import torch
+
+def firing_rate_difference(X_train, y_train, ks):
+    active = (X_train != 0).float()
+    scores = (active[y_train == 1].mean(dim=0) - active[y_train == 0].mean(dim=0)).abs()
+    order = torch.argsort(scores, descending=True)
+    return {k: order[:k] for k in ks}
+
+run_sae_evals(..., selection_method=firing_rate_difference)
+```
+
+The function is called once with all values of `k` (and once more per validation split, on a subset of the training rows, for leak-free validation). It never receives test data. It must return `k` distinct latent indices for every `k`, and it needs a name (a named function, or any callable with a `name` attribute), which is recorded in the results. The search behind the two beam methods (`beam_search`, whose settings are keyword arguments) and per-latent scores such as `auc_scores` and `accuracy_scores` can be imported from `sae_probes.latent_selection` to build on.
+
+Results for a non-default `selection_method` are saved with a `_sel-<method>` suffix (e.g. `..._l1_sel-acc_beam.json`), so they never overwrite or get mistaken for results from the default method. Results with a validation that is not the method's default get a further suffix (`_leakfree` for `"norm_mean_diff"` with `leak_free_validation=True`, `_origval` for the other methods with `leak_free_validation=False`). Each result also records the `selection_method` and `leak_free_validation` used.
+
+When `binarize=True`, latents are selected on the binarized activations that the probe is trained on, whichever method is used. (Versions up to 0.4.2 ranked latents on the continuous activations and binarized afterwards, which often selected latents that separate the classes by activation strength but fire on both.)
+
+The `mean_diff_normalization` argument is deprecated in favor of `selection_method`: `"mean"` is `selection_method="norm_mean_diff"`, `"none"` is `selection_method="raw_mean_diff"`, and a custom normalization function can be passed as `selection_method=mean_diff_selection_fn(normalize_fn)` (from `sae_probes.latent_selection`).
 
 ### Baseline Probes
 
