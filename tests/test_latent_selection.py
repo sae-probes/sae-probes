@@ -5,8 +5,9 @@ import numpy as np
 import pytest
 import torch
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import roc_auc_score
+from sklearn.metrics import f1_score, roc_auc_score
 
+from sae_probes.constants import TARGET_METRICS
 from sae_probes.latent_selection import (
     DEFAULT_SELECTION_METHOD,
     RANKING_METHODS,
@@ -18,6 +19,7 @@ from sae_probes.latent_selection import (
     auc_scores,
     beam_search,
     correlation_scores,
+    f1_scores,
     firing_rate_scores,
     get_sorted_indices,
     mean_act_normalization,
@@ -136,6 +138,52 @@ def test_accuracy_scores_constant_latent_gets_majority_class_accuracy() -> None:
     assert accuracy_scores(X, y).tolist() == pytest.approx([0.75, 0.75])
 
 
+def _brute_force_f1(x: np.ndarray, y: np.ndarray) -> float:
+    """The best weighted F1 of a threshold on x, predicting either class above it."""
+    best = 0.0
+    for threshold in np.concatenate([[-np.inf], np.unique(x)]):
+        pred = (x > threshold).astype(int)
+        for prediction in (pred, 1 - pred):
+            best = max(
+                best,
+                float(f1_score(y, prediction, average="weighted", zero_division=0)),  # type: ignore[arg-type]
+            )
+    return best
+
+
+@pytest.mark.parametrize("binarized", [False, True])
+def test_f1_scores_match_brute_force_with_sklearn(binarized: bool) -> None:
+    for seed, share in ((0, 0.4), (1, 0.1), (2, 0.8)):
+        generator = torch.Generator().manual_seed(seed)
+        X, _ = _sparse_activations(n_samples=120, n_latents=20, seed=seed)
+        y = (torch.rand(120, generator=generator) < share).long()
+        X[:, 0] = X[:, 0] + 1.5 * y
+        X_select = (X != 0).float() if binarized else X
+        scores = f1_scores(X_select != 0 if binarized else X, y)
+        for i in range(X.shape[1]):
+            expected = _brute_force_f1(X_select[:, i].numpy(), y.numpy())
+            assert scores[i].item() == pytest.approx(expected, abs=1e-6)
+        torch.testing.assert_close(f1_scores(X_select, y, chunk_size=7), scores)
+
+
+def test_f1_scores_constant_perfect_and_unbalanced_latents() -> None:
+    # 3 of 12 rows are positive
+    y = torch.tensor([1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    constant = torch.zeros(12)
+    perfect = y.float() * 2.0
+    reversed_ = 5.0 - perfect
+    X = torch.stack([constant, perfect, reversed_], dim=1)
+    scores = f1_scores(X, y)
+    # a constant latent can only predict one class for every row: the larger one
+    majority_only = float(
+        f1_score(y.numpy(), np.zeros(12), average="weighted", zero_division=0)  # type: ignore[arg-type]
+    )
+    assert scores.tolist() == pytest.approx([majority_only, 1.0, 1.0])
+    # unlike accuracy (0.75 here), which does not see that a class is never predicted
+    assert majority_only == pytest.approx(0.75 * (2 * 9 / (2 * 9 + 3)))
+    assert accuracy_scores(X, y)[0].item() == pytest.approx(0.75)
+
+
 def _original_default_order(X: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     """The selection rule as it was written before selection methods existed."""
     X = X.float()
@@ -230,6 +278,7 @@ def test_correlation_scores_are_zero_for_constant_latents() -> None:
         firing_rate_scores,
         auc_scores,
         accuracy_scores,
+        f1_scores,
     ],
 )
 def test_scores_treat_both_directions_alike(score_fn) -> None:
@@ -252,8 +301,11 @@ def test_magnitude_outliers_mislead_the_mean_difference_rules_only() -> None:
 
     assert select_latents(X, y, [1], "norm_mean_diff")[1].tolist() == [1]
     assert select_latents(X, y, [1], "raw_mean_diff")[1].tolist() == [1]
-    for selection_method in ("correlation", "acc_beam", "auc_beam"):
+    for selection_method in ("correlation", "beam"):
         assert select_latents(X, y, [1], selection_method)[1].tolist() == [0]
+    for target_metric in TARGET_METRICS:
+        selected = select_latents(X, y, [1], "beam", target_metric=target_metric)
+        assert selected[1].tolist() == [0]
     for score_fn in (firing_rate_scores, auc_scores, accuracy_scores):
         assert select_latents(X, y, [1], rank_by(score_fn))[1].tolist() == [0]
 
@@ -288,8 +340,7 @@ def test_selection_methods_are_the_five_documented_ones() -> None:
         "norm_mean_diff",
         "raw_mean_diff",
         "correlation",
-        "acc_beam",
-        "auc_beam",
+        "beam",
     )
 
 
@@ -353,8 +404,18 @@ def test_named_methods_return_indices_on_the_device_of_the_activations(
 def test_select_latents_rejects_unknown_methods_and_bad_ks() -> None:
     X, y = _sparse_activations()
     for removed in ("not-a-method", "mean_diff", "auc", "accuracy", "forward"):
-        with pytest.raises(ValueError, match="Invalid selection_method"):
+        with pytest.raises(ValueError, match="Invalid selection_method") as error:
             select_latents(X, y, [1], removed)  # type: ignore[arg-type]
+        assert "target_metric" not in str(error.value)
+    # the two beam methods of an earlier draft: now one method and a target metric
+    for removed, metric in (("acc_beam", "accuracy"), ("auc_beam", "auc")):
+        with pytest.raises(ValueError, match="Invalid selection_method") as error:
+            select_latents(X, y, [1], removed)  # type: ignore[arg-type]
+        assert f'selection_method="beam" with target_metric="{metric}"' in str(
+            error.value
+        )
+    with pytest.raises(ValueError, match="Invalid target_metric"):
+        select_latents(X, y, [1], "beam", target_metric="precision")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="at least 1"):
         select_latents(X, y, [0, 2])
 
@@ -366,7 +427,7 @@ def test_get_sorted_indices_is_only_for_rankings() -> None:
         assert sorted(order.tolist()) == list(range(X.shape[1]))
         assert torch.equal(order[:7], select_latents(X, y, [7], selection_method)[7])
     with pytest.raises(ValueError, match="select_latents"):
-        get_sorted_indices(X, y, "acc_beam")
+        get_sorted_indices(X, y, "beam")
 
 
 def test_rank_by_takes_the_top_scores_and_is_nested() -> None:
@@ -534,22 +595,28 @@ def test_beam_search_at_k_1_is_the_exact_single_latent_rule(binarized: bool) -> 
         X[:, 0] = X[:, 2]
         X[:, 1] = X[:, 3]
         X_select = X != 0 if binarized else X
-        by_accuracy = int(accuracy_scores(X_select, y).argmax())
-        by_auc = int(auc_scores(X_select, y).argmax())
-        assert select_latents(X_select, y, [1], "acc_beam")[1].tolist() == [by_accuracy]
-        assert select_latents(X_select, y, [1], "auc_beam")[1].tolist() == [by_auc]
-        # also when larger sets are searched in the same call
-        together = beam_search(X_select, y, [1, 2, 3], criterion="auc")
-        assert together[1].tolist() == [by_auc]
+        exact = {
+            "auc": int(auc_scores(X_select, y).argmax()),
+            "accuracy": int(accuracy_scores(X_select, y).argmax()),
+            "f1": int(f1_scores(X_select, y).argmax()),
+        }
+        for target_metric in TARGET_METRICS:
+            selected = select_latents(
+                X_select, y, [1], "beam", target_metric=target_metric
+            )
+            assert selected[1].tolist() == [exact[target_metric]]
+            # also when larger sets are searched in the same call
+            together = beam_search(X_select, y, [1, 2, 3], criterion=target_metric)
+            assert together[1].tolist() == [exact[target_metric]]
 
 
-@pytest.mark.parametrize("selection_method", ["acc_beam", "auc_beam"])
+@pytest.mark.parametrize("target_metric", TARGET_METRICS)
 def test_beam_search_beats_correlation_ranking_on_redundant_latents(
-    selection_method,
+    target_metric,
 ) -> None:
     X, y = _redundant_task()
     by_correlation = select_latents(X, y, [2, 3], "correlation")
-    by_beam = select_latents(X, y, [2, 3], selection_method)
+    by_beam = select_latents(X, y, [2, 3], "beam", target_metric=target_metric)
 
     # the two latents most correlated with the label carry the same information
     assert set(by_correlation[2].tolist()) == {0, 1}
@@ -567,7 +634,7 @@ def test_beam_search_pairs_are_the_best_of_all_pairs_under_the_probe() -> None:
     X, y = _sparse_activations(n_samples=150, n_latents=24, seed=3)
     X[:, 0] = X[:, 0] - 1.5 * y  # weaken the dominant latent
     pos = y == 1
-    for criterion in ("accuracy", "auc"):
+    for criterion in TARGET_METRICS:
         scorer = _ProbeBeam(X.double(), pos, criterion, 1.0, 1e8)  # type: ignore[arg-type]
         all_pairs = torch.combinations(torch.arange(X.shape[1]), 2)
         key, _ = scorer.score(all_pairs)
@@ -592,20 +659,20 @@ def test_beam_search_probe_matches_sklearn() -> None:
     )
 
 
-@pytest.mark.parametrize("selection_method", ["acc_beam", "auc_beam"])
+@pytest.mark.parametrize("target_metric", TARGET_METRICS)
 def test_beam_search_is_deterministic_and_ignores_the_random_seed(
-    selection_method,
+    target_metric,
 ) -> None:
     X, y = _sparse_activations(n_samples=150, n_latents=60, seed=5)
     ks = [1, 2, 3, 6, 10]
     torch.manual_seed(0)
-    first = select_latents(X, y, ks, selection_method)
+    first = select_latents(X, y, ks, "beam", target_metric=target_metric)
     torch.manual_seed(123)
-    second = select_latents(X, y, ks, selection_method)
+    second = select_latents(X, y, ks, "beam", target_metric=target_metric)
     for k in ks:
         assert torch.equal(first[k], second[k])
     # the set for one k does not depend on which other values of k are asked for
-    alone = select_latents(X, y, [6], selection_method)
+    alone = select_latents(X, y, [6], "beam", target_metric=target_metric)
     assert torch.equal(alone[6], first[6])
 
 
@@ -633,7 +700,7 @@ def test_beam_search_handles_small_pools_few_rows_and_constant_latents() -> None
     assert 0 < int(y.sum()) < 12
     ks = [1, 2, 3, 8, 11, 12, 20, 40]
     # with and without the limit on searched latents that so few rows give (1 here)
-    for criterion, rows in product(("accuracy", "auc"), (None, 10)):
+    for criterion, rows in product(TARGET_METRICS, (None, 10)):
         # the default pool (4,096) is larger than the number of latents; more latents
         # are asked for than there are rows
         selected = beam_search(
@@ -663,7 +730,7 @@ def test_beam_search_handles_small_pools_few_rows_and_constant_latents() -> None
     with pytest.raises(ValueError, match="between 1 and the number of latents"):
         beam_search(X, y, [41])
     with pytest.raises(ValueError, match="criterion"):
-        beam_search(X, y, [2], criterion="f1")  # type: ignore[arg-type]
+        beam_search(X, y, [2], criterion="precision")  # type: ignore[arg-type]
 
 
 def test_beam_search_with_a_single_class_falls_back_to_correlation_order() -> None:
@@ -725,8 +792,8 @@ def test_get_save_metrics_path_keeps_default_names_and_separates_other_methods(
         assert name(selection_method=selection_method) == (
             f"ds_hook_l1_sel-{selection_method}.json"
         )
-    assert name(selection_method="auc_beam", binarize=True) == (
-        "ds_hook_l1_binarized_sel-auc_beam.json"
+    assert name(selection_method="beam", binarize=True) == (
+        "ds_hook_l1_binarized_sel-beam.json"
     )
     custom = mean_diff_selection_fn(mean_act_normalization)
     assert name(selection_method=custom) == "ds_hook_l1_sel-custom_mean_diff.json"
@@ -734,11 +801,11 @@ def test_get_save_metrics_path_keeps_default_names_and_separates_other_methods(
     # a validation that is not the method's default gets its own file
     assert name(leak_free_validation=False) == "ds_hook_l1.json"
     assert name(leak_free_validation=True) == "ds_hook_l1_leakfree.json"
-    assert name(selection_method="acc_beam", leak_free_validation=True) == (
-        "ds_hook_l1_sel-acc_beam.json"
+    assert name(selection_method="beam", leak_free_validation=True) == (
+        "ds_hook_l1_sel-beam.json"
     )
-    assert name(selection_method="acc_beam", leak_free_validation=False) == (
-        "ds_hook_l1_sel-acc_beam_origval.json"
+    assert name(selection_method="beam", leak_free_validation=False) == (
+        "ds_hook_l1_sel-beam_origval.json"
     )
     assert name(selection_method=custom, leak_free_validation=False) == (
         "ds_hook_l1_sel-custom_mean_diff_origval.json"
@@ -789,7 +856,7 @@ def test_max_searched_latents() -> None:
         _max_searched_latents(100, 0, 64)
 
 
-@pytest.mark.parametrize("criterion", ["accuracy", "auc"])
+@pytest.mark.parametrize("criterion", TARGET_METRICS)
 @pytest.mark.parametrize(
     ("n_pos", "n_neg", "limit"),
     [(30, 200, 3), (120, 45, 4), (200, 12, 1), (4, 6, 1)],
@@ -815,12 +882,12 @@ def test_beam_search_searches_fewer_latents_when_the_smaller_class_is_small(
             assert limited[k][:limit].tolist() == base.tolist()
             assert limited[k][limit:].tolist() == rest[: k - limit]
     # k = 1 is the exact single-latent rule whatever the limit
-    single = accuracy_scores(X, y) if criterion == "accuracy" else auc_scores(X, y)
+    single = {"auc": auc_scores, "accuracy": accuracy_scores, "f1": f1_scores}[
+        criterion
+    ](X, y)
     assert limited[1].tolist() == [int(single.argmax())]
     # the named methods use the default limit
-    named = select_latents(
-        X, y, ks, "acc_beam" if criterion == "accuracy" else "auc_beam"
-    )
+    named = select_latents(X, y, ks, "beam", target_metric=criterion)
     assert all(torch.equal(named[k], limited[k]) for k in ks)
 
 
@@ -867,3 +934,61 @@ def test_default_limit_changes_nothing_up_to_51_latents_at_1024_balanced_rows() 
     # without the limit, 64 latents are searched (and returned in index order)
     assert torch.equal(unlimited[64].sort().values, unlimited[64])
     assert unlimited[70][:64].tolist() == unlimited[64].tolist()
+
+
+def test_get_save_metrics_path_separates_target_metrics(tmp_path) -> None:
+    common = dict(
+        dataset="ds",
+        hook_name="hook",
+        reg_type="l1",
+        model_name="gpt2",
+        sae_results_path=tmp_path,
+    )
+
+    def name(**kwargs) -> str:
+        return get_save_metrics_path(**common, **kwargs).name  # type: ignore[arg-type]
+
+    def custom(X_train, y_train, ks):  # noqa: ARG001
+        return {k: torch.arange(k) for k in ks}
+
+    # the default target metric keeps the existing names
+    assert name(target_metric="auc") == "ds_hook_l1.json"
+    assert name(selection_method="beam", target_metric="auc") == (
+        "ds_hook_l1_sel-beam.json"
+    )
+    assert name(target_metric="accuracy") == "ds_hook_l1_metric-accuracy.json"
+    assert name(selection_method="beam", target_metric="f1") == (
+        "ds_hook_l1_sel-beam_metric-f1.json"
+    )
+    assert name(target_metric="accuracy", leak_free_validation=True) == (
+        "ds_hook_l1_metric-accuracy_leakfree.json"
+    )
+    assert name(
+        selection_method="beam",
+        target_metric="f1",
+        binarize=True,
+        leak_free_validation=False,
+    ) == ("ds_hook_l1_binarized_sel-beam_metric-f1_origval.json")
+
+    # every combination of settings has a file of its own
+    names = {
+        name(
+            selection_method=selection_method,
+            target_metric=target_metric,
+            leak_free_validation=leak_free_validation,
+            binarize=binarize,
+        )
+        for selection_method in (*SELECTION_METHODS, custom)
+        for target_metric in TARGET_METRICS
+        for leak_free_validation in (True, False)
+        for binarize in (False, True)
+    }
+    assert len(names) == 5 * 3 * 2 * 2
+
+    with pytest.raises(ValueError, match="Invalid target_metric"):
+        name(target_metric="precision")
+    # a custom name that could be read as another setting is refused
+    for reserved in ("mine_metric-f1", "mine_origval", "mine_leakfree"):
+        custom.name = reserved  # type: ignore[attr-defined]
+        with pytest.raises(ValueError, match="result file names"):
+            name(selection_method=custom)

@@ -13,8 +13,11 @@ from tqdm import tqdm
 
 from sae_probes.constants import (
     DEFAULT_RESULTS_PATH,
+    DEFAULT_TARGET_METRIC,
     RegType,
     Setting,
+    TargetMetric,
+    check_target_metric,
 )
 from sae_probes.generate_model_activations import ensure_dataset_activations
 from sae_probes.generate_sae_activations import generate_sae_activations
@@ -70,6 +73,7 @@ def get_save_metrics_path(
     frac: float | None = None,
     selection_method: SelectionMethod | SelectionFn = DEFAULT_SELECTION_METHOD,
     leak_free_validation: bool | None = None,
+    target_metric: TargetMetric = DEFAULT_TARGET_METRIC,
 ):
     description_string = f"{dataset}_{hook_name}"
 
@@ -95,6 +99,10 @@ def get_save_metrics_path(
     # the default method keeps the original file names, so existing results stay valid
     if selection_method != DEFAULT_SELECTION_METHOD:
         reg_type_str = f"{reg_type_str}_sel-{selection_method_name(selection_method)}"
+    # and so do results tuned for a metric other than the default (AUC)
+    check_target_metric(target_metric)
+    if target_metric != DEFAULT_TARGET_METRIC:
+        reg_type_str = f"{reg_type_str}_metric-{target_metric}"
     # results with a non-default validation for the method get their own files too
     leak_free = uses_leak_free_validation(selection_method, leak_free_validation)
     if leak_free != uses_leak_free_validation(selection_method):
@@ -156,6 +164,8 @@ class KSparseProbeResult:
     k: int
     indices: list[int]
     metrics: Metrics
+    # the validation value of the target metric at the chosen regularization strength
+    val_target_metric: float
 
 
 def train_k_sparse_probes(
@@ -167,6 +177,7 @@ def train_k_sparse_probes(
     reg_type: RegType,
     selection_method: SelectionMethod | SelectionFn = DEFAULT_SELECTION_METHOD,
     leak_free_validation: bool | None = None,
+    target_metric: TargetMetric = DEFAULT_TARGET_METRIC,
     binarize: bool = False,
     seed: int = 42,
     device: str | torch.device | None = None,
@@ -181,13 +192,22 @@ def train_k_sparse_probes(
     `sae_probes.latent_selection.uses_leak_free_validation` for when it applies), the
     selection is run again for each validation split on that split's training rows
     only, the probe is validated on the latents chosen there, and the reported
-    `val_auc` is not inflated by selection. The final probe is always fitted on all
-    training rows with the latents selected on all of them.
+    validation scores are not inflated by selection. The final probe is always fitted
+    on all training rows with the latents selected on all of them.
+
+    `target_metric` ("auc", "accuracy" or "f1") is the metric the run is tuned for:
+    the "beam" selection method searches for the latents with the best training value
+    of it, and for every selection method the probe's regularization strength is the
+    one with the best validation value of it (see `find_best_reg` for the exact rule
+    and its tie-breaks). Each result has the validation AUC at the chosen strength
+    (`metrics.val_auc`) and the validation value of the target metric there
+    (`val_target_metric`; the same number when the target is "auc").
 
     With `binarize`, latents are selected on, and probes trained on, whether each
-    latent is active. `device` is where "acc_beam" and "auc_beam" run their search.
+    latent is active. `device` is where "beam" runs its search.
     """
     selection_method_name(selection_method)
+    check_target_metric(target_metric)
     leak_free = uses_leak_free_validation(selection_method, leak_free_validation)
 
     def probe_inputs(X: torch.Tensor) -> torch.Tensor:
@@ -195,7 +215,14 @@ def train_k_sparse_probes(
 
     # select latents on what the probe will see
     X_select = probe_inputs(X_train)
-    selected = select_latents(X_select, y_train, ks, selection_method, device=device)
+    selected = select_latents(
+        X_select,
+        y_train,
+        ks,
+        selection_method,
+        device=device,
+        target_metric=target_metric,
+    )
 
     splits: list[tuple[Any, Any]] = []
     selected_in_split: list[dict[int, torch.Tensor]] | None = None
@@ -219,6 +246,7 @@ def train_k_sparse_probes(
                     ks,
                     selection_method,
                     device=device,
+                    target_metric=target_metric,
                 )
             )
 
@@ -241,9 +269,16 @@ def train_k_sparse_probes(
             penalty=reg_type,
             seed=seed,
             cv_fold_inputs=cv_fold_inputs,
+            target_metric=target_metric,
         )
+        assert best.val_target_metric is not None
         results.append(
-            KSparseProbeResult(k=k, indices=indices.tolist(), metrics=best.metrics)
+            KSparseProbeResult(
+                k=k,
+                indices=indices.tolist(),
+                metrics=best.metrics,
+                val_target_metric=best.val_target_metric,
+            )
         )
     return results
 
@@ -280,14 +315,24 @@ def run_sae_eval(
     seed: int = 42,
     selection_method: SelectionMethod | SelectionFn = DEFAULT_SELECTION_METHOD,
     leak_free_validation: bool | None = None,
+    target_metric: TargetMetric = DEFAULT_TARGET_METRIC,
 ):
     """
     Train k-sparse probes on the k SAE latents that `selection_method` chooses on the
     training set: "norm_mean_diff" (default, the method from the original paper),
-    "raw_mean_diff", "correlation", "acc_beam", "auc_beam", or a callable
+    "raw_mean_diff", "correlation", "beam", or a callable
     `select(X_train, y_train, ks) -> {k: indices}` returning, for each k, the indices
     of the k chosen latents. See `sae_probes.latent_selection` for what each method
-    does. "acc_beam" and "auc_beam" run their search on `device`.
+    does. "beam" runs its search on `device`.
+
+    `target_metric` ("auc" by default, "accuracy" or "f1") is the metric the run is
+    tuned for. "beam" searches for the latents with the best training value of it,
+    and for every selection method the probe's regularization strength is chosen by
+    its value on held-out training rows (accuracy and F1 at the probe's 0.5 threshold;
+    F1 is the weighted F1 reported as `test_f1`). With "auc" the strength is chosen
+    exactly as in earlier versions. Each result records `target_metric`, the
+    validation AUC at the chosen strength (`val_auc`) and the validation value of the
+    target metric there (`val_target_metric`).
 
     `leak_free_validation` controls how the probe's regularization strength is
     validated. The original validation selects latents on all training rows and then
@@ -308,6 +353,7 @@ def run_sae_eval(
     selection_method = resolve_selection_method(
         selection_method, mean_diff_normalization
     )
+    check_target_metric(target_metric)
     leak_free = uses_leak_free_validation(selection_method, leak_free_validation)
     activations = generate_sae_activations(
         sae=sae,
@@ -345,6 +391,7 @@ def run_sae_eval(
         reg_type=reg_type,
         selection_method=selection_method,
         leak_free_validation=leak_free,
+        target_metric=target_metric,
         binarize=binarize and setting == "normal",
         seed=seed,
         device=device,
@@ -362,6 +409,8 @@ def run_sae_eval(
                 "reg_type": reg_type,
                 "binarize": binarize,
                 "selection_method": selection_method_name(selection_method),
+                "target_metric": target_metric,
+                "val_target_metric": result.val_target_metric,
                 "leak_free_validation": leak_free,
                 "indices": result.indices,
             }
@@ -388,6 +437,7 @@ def run_sae_eval(
         sae_results_path=results_path,
         selection_method=selection_method,
         leak_free_validation=leak_free_validation,
+        target_metric=target_metric,
     )
 
     print(f"Saving results to {save_path}")
@@ -416,18 +466,28 @@ def run_sae_evals(
     seed: int = 42,
     selection_method: SelectionMethod | SelectionFn = DEFAULT_SELECTION_METHOD,
     leak_free_validation: bool | None = None,
+    target_metric: TargetMetric = DEFAULT_TARGET_METRIC,
 ):
     """
     Run the sparse probing benchmark for an SAE on every dataset.
 
     `selection_method` chooses how the k latents of each k-sparse probe are picked on
     the training set: "norm_mean_diff" (default, the method from the original paper),
-    "raw_mean_diff", "correlation", "acc_beam", "auc_beam", or a callable
+    "raw_mean_diff", "correlation", "beam", or a callable
     `select(X_train, y_train, ks) -> {k: indices}` returning, for each k, the indices
     of the k chosen latents (it must be a named function, or have a `name` attribute).
-    See `sae_probes.latent_selection` for what each method does. "acc_beam" and
-    "auc_beam" search for the best set of latents and want a GPU (`device`). Results
-    for non-default methods are saved under separate file names.
+    See `sae_probes.latent_selection` for what each method does. "beam" searches for
+    the best set of latents and wants a GPU (`device`). Results for non-default
+    methods are saved under separate file names.
+
+    `target_metric` is the metric the run is tuned for: "auc" (default), "accuracy"
+    or "f1" (the weighted F1 reported as `test_f1`). It decides what "beam" searches
+    for (the latents with the best training value of that metric) and, for every
+    selection method, how the probe's regularization strength is chosen (by the
+    metric's value on held-out training rows; accuracy and F1 at the probe's 0.5
+    threshold). One run is tuned for one metric: run once per metric you report.
+    With "auc" the strength is chosen exactly as in earlier versions. Results for
+    another target metric are saved under separate file names (`_metric-<name>`).
 
     `leak_free_validation` controls how the probe's regularization strength is
     validated. The original validation selects latents on all training rows and then
@@ -444,6 +504,7 @@ def run_sae_evals(
     selection_method = resolve_selection_method(
         selection_method, mean_diff_normalization
     )
+    check_target_metric(target_metric)
     if datasets is None:
         datasets = DATASETS
     with resolve_model_cache_path(model_cache_path) as resolved_cache_path:
@@ -467,6 +528,7 @@ def run_sae_evals(
                     sae_results_path=results_path,
                     selection_method=selection_method,
                     leak_free_validation=leak_free_validation,
+                    target_metric=target_metric,
                 )
                 if save_path.exists():
                     print(
@@ -490,6 +552,7 @@ def run_sae_evals(
                         device=device,
                         selection_method=selection_method,
                         leak_free_validation=leak_free_validation,
+                        target_metric=target_metric,
                         seed=seed,
                     )
                     assert success
@@ -508,6 +571,7 @@ def run_sae_evals(
                         sae_results_path=results_path,
                         selection_method=selection_method,
                         leak_free_validation=leak_free_validation,
+                        target_metric=target_metric,
                     )
                     if save_path.exists():
                         print(
@@ -531,6 +595,7 @@ def run_sae_evals(
                             device=device,
                             selection_method=selection_method,
                             leak_free_validation=leak_free_validation,
+                            target_metric=target_metric,
                             seed=seed,
                         )
                         assert success
@@ -547,6 +612,7 @@ def run_sae_evals(
                         sae_results_path=results_path,
                         selection_method=selection_method,
                         leak_free_validation=leak_free_validation,
+                        target_metric=target_metric,
                     )
                     if save_path.exists():
                         print(
@@ -570,6 +636,7 @@ def run_sae_evals(
                             device=device,
                             selection_method=selection_method,
                             leak_free_validation=leak_free_validation,
+                            target_metric=target_metric,
                             seed=seed,
                         )
                         assert success

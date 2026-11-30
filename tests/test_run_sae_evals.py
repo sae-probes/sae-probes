@@ -1,12 +1,15 @@
 import importlib
 import json
 from dataclasses import asdict
+from itertools import product
 from pathlib import Path
 
 import numpy as np
 import pytest
 import torch
 from sae_lens import SAE
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import accuracy_score, f1_score, roc_auc_score
 from transformer_lens import HookedTransformer
 
 from sae_probes import latent_selection
@@ -33,7 +36,12 @@ from sae_probes.utils_data import (
     get_dataset_sizes,
     get_training_sizes,
 )
-from sae_probes.utils_training import find_best_reg, get_cv, get_splits
+from sae_probes.utils_training import (
+    _best_strength_index,
+    find_best_reg,
+    get_cv,
+    get_splits,
+)
 from tests.helpers import TEST_DATASET_NAME, generate_model_activations
 
 # sae_probes/__init__.py re-exports the run_sae_evals function, which shadows the
@@ -797,9 +805,7 @@ def test_run_sae_eval_binarize_thresholds_at_nonzero(
     torch.testing.assert_close(probe_inputs["X_test"], raw_test != 0)
 
 
-@pytest.mark.parametrize(
-    "selection_method", ["raw_mean_diff", "correlation", "acc_beam", "auc_beam"]
-)
+@pytest.mark.parametrize("selection_method", ["raw_mean_diff", "correlation", "beam"])
 def test_run_sae_eval_selection_method_ranks_latents_on_probe_inputs(
     gpt2_l4_sae: SAE,
     tmp_path: Path,
@@ -975,7 +981,7 @@ def test_run_sae_eval_deprecated_mean_diff_normalization_maps_to_selection_metho
 
 def test_resolve_selection_method() -> None:
     assert resolve_selection_method() == "norm_mean_diff"
-    assert resolve_selection_method("auc_beam") == "auc_beam"
+    assert resolve_selection_method("beam") == "beam"
     with pytest.raises(ValueError, match="Invalid selection_method"):
         resolve_selection_method("auc")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="needs a name"):
@@ -997,7 +1003,7 @@ def test_resolve_selection_method() -> None:
     assert selection_fn(X, y, [1, 2])[2].tolist() == [0, 1]  # type: ignore[operator]
 
     with pytest.warns(DeprecationWarning), pytest.raises(ValueError, match="not both"):
-        resolve_selection_method("auc_beam", "mean")
+        resolve_selection_method("beam", "mean")
     with (
         pytest.warns(DeprecationWarning),
         pytest.raises(ValueError, match="Invalid mean_diff_normalization"),
@@ -1169,7 +1175,7 @@ def test_leak_free_validation_can_be_turned_on_for_the_default_method(
     assert [r.indices for r in leak_free] == [r.indices for r in default]
 
 
-@pytest.mark.parametrize("selection_method", ["correlation", "acc_beam", "callable"])
+@pytest.mark.parametrize("selection_method", ["correlation", "beam", "callable"])
 def test_leak_free_validation_can_be_turned_off(
     selection_method, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1232,11 +1238,11 @@ def test_train_k_sparse_probes_with_few_rows_and_binarized_inputs(
     probe_calls.clear()
     X_train, y_train, X_test, y_test = _probe_task(200)
     (result,) = train_k_sparse_probes(
-        X_train, y_train, X_test, y_test, [3], "l2", "auc_beam", binarize=True
+        X_train, y_train, X_test, y_test, [3], "l2", "beam", binarize=True
     )
-    selected = select_latents(X_train != 0, y_train, [3], "auc_beam")[3]
+    selected = select_latents(X_train != 0, y_train, [3], "beam")[3]
     assert result.indices == selected.tolist()
-    in_split = select_latents(X_train[:160] != 0, y_train[:160], [3], "auc_beam")[3]
+    in_split = select_latents(X_train[:160] != 0, y_train[:160], [3], "beam")[3]
     (fold,) = probe_calls[0]["cv_fold_inputs"]
     assert probe_calls[0]["X_train"].dtype == torch.bool
     torch.testing.assert_close(fold[0], X_train[:160][:, in_split] != 0)
@@ -1256,7 +1262,7 @@ def test_leak_free_validation_limits_the_beam_by_the_rows_of_each_split(
     monkeypatch.setattr(run_sae_evals_module, "find_best_reg", capture_probe_inputs)
     k = 14
     (result,) = train_k_sparse_probes(
-        X_train, y_train, X_test, y_test, [k], "l2", "acc_beam"
+        X_train, y_train, X_test, y_test, [k], "l2", "beam"
     )
 
     # 150 training rows per class: up to 15 latents are searched, so all 14 are
@@ -1277,3 +1283,317 @@ def test_leak_free_validation_limits_the_beam_by_the_rows_of_each_split(
     (fold,) = probe_calls[0]["cv_fold_inputs"]
     torch.testing.assert_close(fold[0], X_inner[:, in_split])
     torch.testing.assert_close(fold[1], X_train[240:][:, in_split])
+
+
+# ----------------------------------------------------------------------------
+# the target metric
+# ----------------------------------------------------------------------------
+
+STRENGTHS = np.logspace(5, -5, 10)
+
+
+def _validation_table(
+    X_train: torch.Tensor, y_train: torch.Tensor, seed: int = 42
+) -> list[dict[str, float]]:
+    """
+    For each regularization strength (weakest first), the validation AUC, accuracy
+    and F1 of an L2 probe fitted on the rows before the held-out block, computed
+    without find_best_reg.
+    """
+    ((train_index, val_index),) = _validation_splits(y_train, seed)
+    y_val = y_train[val_index].numpy()
+    table = []
+    for C in STRENGTHS:
+        model = LogisticRegression(C=C, random_state=seed, max_iter=1000)
+        # (fitted on tensors, as find_best_reg does: scikit-learn then works in float64)
+        model.fit(X_train[train_index], y_train[train_index])
+        predicted = model.predict(X_train[val_index])
+        table.append(
+            {
+                "C": float(C),
+                "auc": float(
+                    roc_auc_score(y_val, model.predict_proba(X_train[val_index])[:, 1])
+                ),
+                "accuracy": float(accuracy_score(y_val, predicted)),
+                "f1": float(
+                    f1_score(y_val, predicted, average="weighted", zero_division=0)  # type: ignore[arg-type]
+                ),
+            }
+        )
+    return table
+
+
+def _documented_choice(table: list[dict[str, float]], target_metric: str) -> dict:
+    """The row of the table that the documented rule chooses."""
+    if target_metric == "auc":
+        # the highest validation AUC; of exact ties, the weakest regularization
+        return max(table, key=lambda row: row["auc"])
+    # the highest validation metric, then the highest validation AUC, then the
+    # weakest regularization
+    best = max(row[target_metric] for row in table)
+    tied = [row for row in table if row[target_metric] >= best - 1e-12]
+    best_auc = max(row["auc"] for row in tied)
+    tied = [row for row in tied if row["auc"] >= best_auc - 1e-12]
+    return max(tied, key=lambda row: row["C"])
+
+
+def _fit(X_train, y_train, X_test, y_test, **kwargs):
+    return find_best_reg(
+        X_train=X_train,
+        y_train=y_train,
+        X_test=X_test,
+        y_test=y_test,
+        penalty="l2",
+        seed=42,
+        **kwargs,
+    )
+
+
+def test_find_best_reg_with_target_auc_is_the_original_rule() -> None:
+    X_train, y_train, X_test, y_test = _probe_task(300)
+    X_train, X_test = X_train[:, 1:8], X_test[:, 1:8]
+    original = _fit(X_train, y_train, X_test, y_test)
+    explicit = _fit(X_train, y_train, X_test, y_test, target_metric="auc")
+    chosen = _documented_choice(_validation_table(X_train, y_train), "auc")
+
+    assert original.classifier.C == explicit.classifier.C == chosen["C"]  # type: ignore[attr-defined]
+    assert original.metrics == explicit.metrics
+    assert original.metrics.val_auc == pytest.approx(chosen["auc"], abs=1e-12)
+    # the validation value of the target metric is the validation AUC itself
+    assert original.val_target_metric == original.metrics.val_auc
+    assert explicit.val_target_metric == explicit.metrics.val_auc
+    with pytest.raises(ValueError, match="Invalid target_metric"):
+        _fit(X_train, y_train, X_test, y_test, target_metric="precision")
+
+
+@pytest.mark.parametrize("target_metric", ["accuracy", "f1"])
+def test_find_best_reg_breaks_ties_by_auc_and_then_weaker_regularization(
+    target_metric: str,
+) -> None:
+    # noisy labels: the documented rule, applied to a table computed independently
+    X_train, y_train, X_test, y_test = _probe_task(300)
+    X_train, X_test = X_train[:, 1:8], X_test[:, 1:8]
+    table = _validation_table(X_train, y_train)
+    chosen = _documented_choice(table, target_metric)
+    result = _fit(X_train, y_train, X_test, y_test, target_metric=target_metric)
+    assert result.classifier.C == chosen["C"]  # type: ignore[attr-defined]
+    assert result.val_target_metric == pytest.approx(chosen[target_metric], abs=1e-12)
+    assert result.metrics.val_auc == pytest.approx(chosen["auc"], abs=1e-12)
+
+    # a latent that separates the classes: at least three strengths are perfect on
+    # the validation rows, in the metric and in AUC. The target metric then takes
+    # the weakest regularization among them (the first of the grid), as AUC does
+    generator = torch.Generator().manual_seed(0)
+    y = (torch.arange(260) % 2).long()
+    X = torch.rand(260, 3, generator=generator)
+    X[:, 0] = X[:, 0] + 3.0 * y
+    X_train, y_train, X_test, y_test = X[:200], y[:200], X[200:], y[200:]
+    table = _validation_table(X_train, y_train)
+    perfect = [row for row in table if row[target_metric] == 1.0 and row["auc"] == 1.0]
+    assert len(perfect) >= 3 and table[0] in perfect
+    chosen = _documented_choice(table, target_metric)
+    assert chosen["C"] == max(row["C"] for row in perfect) == STRENGTHS[0]
+    by_metric = _fit(X_train, y_train, X_test, y_test, target_metric=target_metric)
+    by_auc = _fit(X_train, y_train, X_test, y_test, target_metric="auc")
+    assert by_metric.classifier.C == chosen["C"]  # type: ignore[attr-defined]
+    assert by_auc.classifier.C == STRENGTHS[0]  # type: ignore[attr-defined]
+    assert by_metric.val_target_metric == 1.0 and by_metric.metrics.val_auc == 1.0
+
+
+def _task_where_auc_and_accuracy_disagree() -> tuple[torch.Tensor, ...]:
+    """
+    Two latents. The second has a small scale, so the probe only uses it under weak
+    regularization. In the 160 rows the probe is fitted on for validation, both carry
+    the label. The 40 held-out rows are built so that using the second latent puts
+    ten more of them on the right side of the decision threshold (better accuracy),
+    but ranks six negatives above positives (worse AUC).
+    """
+    generator = torch.Generator().manual_seed(0)
+    first = torch.randn(160, generator=generator)
+    second = torch.randn(160, generator=generator)
+    logits = 1.5 * first + 3.0 * second
+    y_fit = (torch.rand(160, generator=generator) < torch.sigmoid(logits)).long()
+    # held-out rows as (first latent, second latent, label)
+    groups = [
+        (3.0, 0.0, 1, 10),  # clear positives
+        (-3.0, 0.0, 0, 10),  # clear negatives
+        (-1.0, 1.0, 1, 10),  # positives that only the second latent gets right
+        (-2.0, 0.0, 1, 4),  # positives that are always wrong
+        (-5.0, 7.0, 0, 6),  # negatives that the second latent ranks too high
+    ]
+    held_out = torch.tensor(
+        [[a, b, label] for a, b, label, count in groups for _ in range(count)]
+    )
+    X_train = torch.cat([torch.stack([first, second], dim=1), held_out[:, :2]])
+    y_train = torch.cat([y_fit, held_out[:, 2].long()])
+    X_test = torch.randn(100, 2, generator=generator)
+    y_test = (1.5 * X_test[:, 0] + 3.0 * X_test[:, 1] > 0).long()
+    scale = torch.tensor([1.0, 1 / 30])
+    return X_train * scale, y_train, X_test * scale, y_test
+
+
+def test_each_target_metric_chooses_its_own_regularization_strength() -> None:
+    X_train, y_train, X_test, y_test = _task_where_auc_and_accuracy_disagree()
+    table = _validation_table(X_train, y_train)
+    best_auc = _documented_choice(table, "auc")
+    best_accuracy = _documented_choice(table, "accuracy")
+    # the best validation AUC needs stronger regularization than the best accuracy,
+    # and each strength is worse on the other metric
+    assert best_auc["C"] < best_accuracy["C"]
+    assert best_auc["auc"] > best_accuracy["auc"]
+    assert best_accuracy["accuracy"] > best_auc["accuracy"]
+
+    chosen = {
+        target_metric: _fit(
+            X_train, y_train, X_test, y_test, target_metric=target_metric
+        )
+        for target_metric in ("auc", "accuracy", "f1")
+    }
+    assert chosen["auc"].classifier.C == best_auc["C"]  # type: ignore[attr-defined]
+    assert chosen["accuracy"].classifier.C == best_accuracy["C"]  # type: ignore[attr-defined]
+    assert chosen["f1"].classifier.C == _documented_choice(table, "f1")["C"]  # type: ignore[attr-defined]
+    assert chosen["auc"].metrics.val_auc == pytest.approx(best_auc["auc"])
+    assert chosen["accuracy"].metrics.val_auc == pytest.approx(best_accuracy["auc"])
+    assert chosen["accuracy"].val_target_metric == pytest.approx(
+        best_accuracy["accuracy"]
+    )
+
+    # the same through the pipeline, for a selection function
+    def both_latents(X, y, ks):  # noqa: ARG001
+        return {k: torch.arange(k) for k in ks}
+
+    for target_metric, leak_free_validation in product(
+        ("auc", "accuracy", "f1"), (False, True)
+    ):
+        (result,) = train_k_sparse_probes(
+            X_train,
+            y_train,
+            X_test,
+            y_test,
+            [2],
+            "l2",
+            both_latents,
+            leak_free_validation=leak_free_validation,
+            target_metric=target_metric,  # type: ignore[arg-type]
+        )
+        assert result.metrics == chosen[target_metric].metrics
+        assert result.val_target_metric == chosen[target_metric].val_target_metric
+
+
+@pytest.mark.parametrize("target_metric", ["auc", "accuracy", "f1"])
+def test_the_target_metric_reaches_the_beam_and_the_probe(
+    target_metric, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    X_train, y_train, X_test, y_test = _probe_task(200)
+    probe_calls = []
+
+    def capture_probe_inputs(**kwargs):
+        probe_calls.append(kwargs)
+        return find_best_reg(**kwargs)
+
+    monkeypatch.setattr(run_sae_evals_module, "find_best_reg", capture_probe_inputs)
+    ks = [1, 3]
+    results = train_k_sparse_probes(
+        X_train, y_train, X_test, y_test, ks, "l2", "beam", target_metric=target_metric
+    )
+    searched = beam_search(X_train, y_train, ks, criterion=target_metric)
+    in_split = beam_search(X_train[:160], y_train[:160], ks, criterion=target_metric)
+    for k, result, call in zip(ks, results, probe_calls):
+        assert result.indices == searched[k].tolist()
+        assert call["target_metric"] == target_metric
+        (fold,) = call["cv_fold_inputs"]
+        torch.testing.assert_close(fold[0], X_train[:160][:, in_split[k]])
+    # a ranking ignores the target metric when selecting, but not when validating
+    probe_calls.clear()
+    (ranked,) = train_k_sparse_probes(
+        X_train,
+        y_train,
+        X_test,
+        y_test,
+        [3],
+        "l2",
+        "correlation",
+        target_metric=target_metric,
+    )
+    assert (
+        ranked.indices
+        == select_latents(X_train, y_train, [3], "correlation")[3].tolist()
+    )
+    assert probe_calls[0]["target_metric"] == target_metric
+    with pytest.raises(ValueError, match="Invalid target_metric"):
+        train_k_sparse_probes(
+            X_train,
+            y_train,
+            X_test,
+            y_test,
+            ks,
+            "l2",
+            target_metric="precision",  # type: ignore[arg-type]
+        )
+
+
+def test_run_sae_eval_records_the_target_metric(
+    gpt2_l4_sae: SAE, tmp_path: Path, gpt2_model: HookedTransformer
+) -> None:
+    model_cache_path = tmp_path / "model_cache"
+    results_path = tmp_path / "sae_cache"
+    hook_name = "blocks.4.hook_resid_post"
+    generate_model_activations(gpt2_model, model_cache_path, layers=[4])
+    common = dict(
+        sae=gpt2_l4_sae,
+        dataset=TEST_DATASET_NAME,
+        hook_name=hook_name,
+        reg_type="l2",
+        setting="normal",
+        model_name="gpt2",
+        device="cpu",
+        results_path=results_path,
+        model_cache_path=model_cache_path,
+        batch_size=32,
+        ks=[2],
+    )
+    path = dict(
+        dataset=TEST_DATASET_NAME,
+        hook_name=hook_name,
+        reg_type="l2",
+        model_name="gpt2",
+        sae_results_path=results_path,
+    )
+    run_sae_eval(**common)  # type: ignore[arg-type]
+    run_sae_eval(**common, target_metric="f1")  # type: ignore[arg-type]
+
+    default_path = get_save_metrics_path(**path)  # type: ignore[arg-type]
+    f1_path = get_save_metrics_path(**path, target_metric="f1")  # type: ignore[arg-type]
+    assert default_path.name.endswith("_l2.json")
+    assert f1_path.name.endswith("_l2_metric-f1.json")
+    with open(default_path) as f:
+        (default,) = json.load(f)
+    with open(f1_path) as f:
+        (for_f1,) = json.load(f)
+    assert default["target_metric"] == "auc"
+    assert default["val_target_metric"] == default["val_auc"]
+    assert for_f1["target_metric"] == "f1"
+    assert 0.0 <= for_f1["val_target_metric"] <= 1.0
+    assert 0.0 <= for_f1["val_auc"] <= 1.0
+    # the latents do not depend on the target metric for a ranking
+    assert for_f1["indices"] == default["indices"]
+
+
+def test_best_strength_index_breaks_ties_by_auc_and_then_weaker_regularization() -> (
+    None
+):
+    # strengths are listed from the weakest to the strongest regularization
+    # a single best value of the target metric: nothing to break
+    assert _best_strength_index([0.7, 0.9, 0.8], [0.99, 0.50, 0.99]) == 1
+    # three strengths share the best accuracy: the one with the highest AUC
+    assert _best_strength_index([0.9, 0.9, 0.9, 0.8], [0.70, 0.75, 0.72, 0.99]) == 1
+    # two of them also share that AUC: the weaker regularization (the first listed)
+    assert _best_strength_index([0.9, 0.9, 0.9, 0.8], [0.75, 0.70, 0.75, 0.99]) == 0
+    assert _best_strength_index([0.9, 0.8, 0.9, 0.9], [0.70, 0.99, 0.75, 0.75]) == 2
+    assert _best_strength_index([0.9, 0.9, 0.9, 0.9], [0.75, 0.75, 0.75, 0.75]) == 0
+    # values within 1e-12 of each other count as tied, larger differences do not
+    assert _best_strength_index([0.9, 0.9 - 1e-14, 0.8], [0.6, 0.7, 0.9]) == 1
+    assert _best_strength_index([0.9, 0.9 - 1e-9, 0.8], [0.6, 0.7, 0.9]) == 0
+    assert _best_strength_index([0.9, 0.9], [0.7, 0.7 + 1e-14]) == 0
+    assert _best_strength_index([0.9, 0.9], [0.7, 0.7 + 1e-9]) == 1
+    assert _best_strength_index([0.9, 0.9], [0.7 + 1e-9, 0.7]) == 0

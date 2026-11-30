@@ -21,12 +21,12 @@ Named methods:
   standard deviation, and gives the same ranking as Cohen's d. A latent whose class
   difference comes from a few very large activations has a large standard deviation,
   so it is ranked lower than by the mean-difference rules.
-- ``acc_beam`` / ``auc_beam``: search for the set of k latents on which a probe has the
-  best training accuracy / training AUC (see `beam_search`). The three rankings score
-  every latent on its own, so their k best latents are often redundant (several
-  latents that fire on the same examples); the beams score whole sets. With few
-  training rows in the smaller class they search for only a few latents and take the
-  rest in order of correlation.
+- ``beam``: search for the set of k latents on which a probe has the best training
+  AUC, accuracy or F1, whichever is the run's ``target_metric`` (see `beam_search`).
+  The three rankings score every latent on its own, so their k best latents are often
+  redundant (several latents that fire on the same examples); the beam scores whole
+  sets. With few training rows in the smaller class it searches for only a few
+  latents and takes the rest in order of correlation.
 
 A custom method is any callable ``select(X_train, y_train, ks) -> {k: indices}``.
 
@@ -35,7 +35,7 @@ A method may be called on a subset of the training rows: with leak-free validati
 regularization strength are selected without the validation rows.
 
 This module also has the per-latent scores the rankings are built from, and a few
-more (`auc_scores`, `accuracy_scores`, `firing_rate_scores`): each takes ``(X, y)`` and
+more (`auc_scores`, `accuracy_scores`, `f1_scores`, `firing_rate_scores`): each takes ``(X, y)`` and
 returns one non-negative score per latent, larger meaning the latent separates the two
 classes better on its own. All of them are symmetric in the direction of the
 association (a latent that is active on class 0 scores the same as an otherwise
@@ -49,12 +49,17 @@ from typing import Literal
 
 import torch
 
+from sae_probes.constants import (
+    DEFAULT_TARGET_METRIC,
+    TargetMetric,
+    check_target_metric,
+)
+
 SelectionMethod = Literal[
     "norm_mean_diff",
     "raw_mean_diff",
     "correlation",
-    "acc_beam",
-    "auc_beam",
+    "beam",
 ]
 # (X, y) -> one score per latent
 ScoreFn = Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
@@ -62,14 +67,13 @@ ScoreFn = Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
 SelectionFn = Callable[
     [torch.Tensor, torch.Tensor, list[int]], Mapping[int, torch.Tensor]
 ]
-BeamCriterion = Literal["accuracy", "auc"]
+BeamCriterion = TargetMetric
 
 SELECTION_METHODS: tuple[SelectionMethod, ...] = (
     "norm_mean_diff",
     "raw_mean_diff",
     "correlation",
-    "acc_beam",
-    "auc_beam",
+    "beam",
 )
 DEFAULT_SELECTION_METHOD: SelectionMethod = "norm_mean_diff"
 # methods that score each latent on its own and take the top k
@@ -82,6 +86,10 @@ RANKING_METHODS: tuple[SelectionMethod, ...] = (
 # number of latents sorted at once by the rank-based scorers
 _CHUNK_SIZE = 4096
 _VALID_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.\-]*")
+# names that cannot be told apart from other settings in a result file name
+_RESERVED_NAME_ENDINGS = ("_leakfree", "_origval")
+# names of an earlier draft, and the target metric that now selects the same search
+_FORMER_BEAM_NAMES = {"acc_beam": "accuracy", "auc_beam": "auc"}
 
 
 # ----------------------------------------------------------------------------
@@ -189,6 +197,57 @@ def accuracy_scores(
     return scores
 
 
+def f1_scores(
+    X: torch.Tensor, y: torch.Tensor, chunk_size: int = _CHUNK_SIZE
+) -> torch.Tensor:
+    """
+    The best training F1 of a single threshold on each latent's activation,
+    predicting either class above the threshold. F1 is the one the library reports
+    as `test_f1`, scikit-learn's `f1_score(average="weighted")`: the F1 of each class,
+    weighted by the class's share of the rows (so it does not depend on which class
+    is called positive).
+    """
+    X = _as_float(X)
+    pos = (y == 1).to(X.device)
+    n_pos = int(pos.sum())
+    n_neg = pos.numel() - n_pos
+    scores = torch.empty(X.shape[1], dtype=X.dtype, device=X.device)
+    for start in range(0, X.shape[1], chunk_size):
+        values, order = X[:, start : start + chunk_size].sort(dim=0)
+        pos_sorted = pos[order]
+        # number of positives / negatives with an activation at or below each sorted value
+        pos_below = pos_sorted.cumsum(dim=0)
+        neg_below = (~pos_sorted).cumsum(dim=0)
+        # predict class 1 above the threshold and class 0 at or below it, or the reverse
+        f1 = torch.maximum(
+            _weighted_f1(n_pos - pos_below, neg_below, n_pos, n_neg),
+            _weighted_f1(pos_below, n_neg - neg_below, n_pos, n_neg),
+        )
+        # a threshold can only sit between two distinct activation values
+        is_boundary = torch.ones_like(pos_sorted)
+        is_boundary[:-1] = values[1:] != values[:-1]
+        f1 = torch.where(is_boundary, f1, torch.zeros_like(f1))
+        scores[start : start + chunk_size] = f1.max(dim=0).values.to(X.dtype)
+    return scores
+
+
+def _weighted_f1(
+    true_pos: torch.Tensor, true_neg: torch.Tensor, n_pos: int, n_neg: int
+) -> torch.Tensor:
+    """
+    scikit-learn's `f1_score(average="weighted")` from the number of correctly
+    predicted rows of each class: the F1 of each class (0 where it is undefined),
+    weighted by the class's share of the rows.
+    """
+    true_pos = true_pos.to(torch.float64)
+    true_neg = true_neg.to(torch.float64)
+    # false positives + false negatives: the same for both classes
+    errors = (n_pos - true_pos) + (n_neg - true_neg)
+    f1_pos = 2 * true_pos / (2 * true_pos + errors).clamp_min(1)
+    f1_neg = 2 * true_neg / (2 * true_neg + errors).clamp_min(1)
+    return (n_pos * f1_pos + n_neg * f1_neg) / max(n_pos + n_neg, 1)
+
+
 # ----------------------------------------------------------------------------
 # rankings
 # ----------------------------------------------------------------------------
@@ -240,7 +299,7 @@ def beam_search(
     y_train: torch.Tensor,
     ks: Sequence[int],
     *,
-    criterion: BeamCriterion = "accuracy",
+    criterion: BeamCriterion = DEFAULT_TARGET_METRIC,
     beam_width: int = 16,
     n_extensions: int = 32,
     pool_size: int = 4096,
@@ -255,12 +314,15 @@ def beam_search(
 ) -> dict[int, torch.Tensor]:
     """
     For each k, search for the k latents on which a logistic-regression probe has the
-    best training accuracy (`criterion="accuracy"`) or training AUC (`"auc"`).
-    `selection_method="acc_beam"` and `"auc_beam"` are this function with its default
-    arguments.
+    best training AUC (`criterion="auc"`, the default), accuracy (`"accuracy"`) or F1
+    (`"f1"`: the weighted F1 the library reports as `test_f1`; accuracy and F1 are
+    those of the probe's predictions at its 0.5 threshold). `selection_method="beam"`
+    is this function with its default arguments and the run's `target_metric` as the
+    criterion.
 
-    - k = 1: the exact single-latent rule: the latent with the best single-threshold
-      training accuracy (`accuracy_scores`), or the best AUC (`auc_scores`).
+    - k = 1: the exact single-latent rule: the latent with the best AUC
+      (`auc_scores`), or the best single-threshold training accuracy
+      (`accuracy_scores`) or F1 (`f1_scores`).
     - k = 2: every pair among the `pool_size` latents most correlated with the label
       is screened in closed form by the R^2 of a least-squares fit of the label, and
       the `n_pairs` best pairs are scored by the probe.
@@ -298,8 +360,10 @@ def beam_search(
     the batched probe fits (and so the memory used). Returns, for each k, latent
     indices on the device of `X_train`.
     """
-    if criterion not in ("accuracy", "auc"):
-        raise ValueError(f'criterion must be "accuracy" or "auc", got {criterion!r}')
+    if criterion not in ("auc", "accuracy", "f1"):
+        raise ValueError(
+            f'criterion must be "auc", "accuracy" or "f1", got {criterion!r}'
+        )
     out_device = X_train.device
     X = _as_float(X_train)
     if device is not None:
@@ -329,9 +393,12 @@ def beam_search(
     largest = min(max(ks), max_searched, pool.numel())
     sets: dict[int, torch.Tensor] = {}
     if 1 in ks or largest < 2:
-        single = (
-            accuracy_scores(X, pos) if criterion == "accuracy" else auc_scores(X, pos)
-        )
+        single_latent_score = {
+            "auc": auc_scores,
+            "accuracy": accuracy_scores,
+            "f1": f1_scores,
+        }[criterion]
+        single = single_latent_score(X, pos)
         sets[1] = torch.argsort(single, descending=True, stable=True)[:1]
     if largest >= 2:
         dtype = torch.float32 if X.device.type == "mps" else torch.float64
@@ -483,6 +550,15 @@ class _ProbeBeam:
             if self.criterion == "accuracy":
                 accuracy = ((logits > 0) == self.pos).to(A.dtype).mean(1)
                 keys.append(accuracy - 1e-6 * torch.tanh(log_loss))
+            elif self.criterion == "f1":
+                predicted = logits > 0
+                f1 = _weighted_f1(
+                    (predicted & self.pos).sum(1),
+                    (~predicted & ~self.pos).sum(1),
+                    int(self.pos.sum()),
+                    int((~self.pos).sum()),
+                ).to(A.dtype)
+                keys.append(f1 - 1e-6 * torch.tanh(log_loss))
             else:
                 auc = _auc_of_logits(logits, self.pos).to(A.dtype)
                 keys.append(auc - 1e-9 * torch.tanh(log_loss))
@@ -633,10 +709,16 @@ def selection_method_name(selection_method: SelectionMethod | SelectionFn) -> st
     """
     if isinstance(selection_method, str):
         if selection_method not in SELECTION_METHODS:
+            hint = ""
+            if selection_method in _FORMER_BEAM_NAMES:
+                hint = (
+                    ' For a beam search use selection_method="beam" with '
+                    f'target_metric="{_FORMER_BEAM_NAMES[selection_method]}".'
+                )
             raise ValueError(
                 f"Invalid selection_method: {selection_method!r}. Use one of "
                 f"{list(SELECTION_METHODS)} or a function "
-                "select(X_train, y_train, ks) -> {k: indices}."
+                "select(X_train, y_train, ks) -> {k: indices}." + hint
             )
         return selection_method
     if not callable(selection_method):
@@ -657,6 +739,12 @@ def selection_method_name(selection_method: SelectionMethod | SelectionFn) -> st
         raise ValueError(
             f"A custom selection_method cannot be named {name!r}, which is a built-in "
             "method. Rename the function or set a different `name` attribute on it."
+        )
+    if "_metric-" in name or name.endswith(_RESERVED_NAME_ENDINGS):
+        raise ValueError(
+            f"A custom selection_method cannot be named {name!r}: '_metric-' and the "
+            f"endings {list(_RESERVED_NAME_ENDINGS)} mark other settings in result "
+            "file names. Rename the function or set a different `name` attribute on it."
         )
     return name
 
@@ -688,6 +776,7 @@ def select_latents(
     ks: Sequence[int],
     selection_method: SelectionMethod | SelectionFn = DEFAULT_SELECTION_METHOD,
     device: str | torch.device | None = None,
+    target_metric: TargetMetric = DEFAULT_TARGET_METRIC,
 ) -> dict[int, torch.Tensor]:
     """
     The latents each k-sparse probe is trained on: for every k in `ks`, the indices of
@@ -697,17 +786,19 @@ def select_latents(
     k larger than the number of latents selects every latent. What a custom method
     returns is checked: it must map every requested k to k distinct latent indices.
 
-    `device` is where "acc_beam" and "auc_beam" run their search (default: where
-    `X_train` is); the other methods ignore it. The indices are returned on the device
-    of `X_train`.
+    `target_metric` is what "beam" searches for (the best training AUC, accuracy or
+    F1); the other methods ignore it. `device` is where "beam" runs its search
+    (default: where `X_train` is); the other methods ignore it too. The indices are
+    returned on the device of `X_train`.
     """
     name = selection_method_name(selection_method)
+    check_target_metric(target_metric)
     n_latents = X_train.shape[1]
     ks = [int(k) for k in ks]
     if any(k < 1 for k in ks):
         raise ValueError(f"Every k must be at least 1, got {ks}")
     requested = sorted({min(k, n_latents) for k in ks})
-    select = _selection_fn(selection_method, device)
+    select = _selection_fn(selection_method, device, target_metric)
     selected = _check_selection(
         select(X_train, y_train, requested), requested, n_latents, name
     )
@@ -739,6 +830,7 @@ def get_sorted_indices(
 def _selection_fn(
     selection_method: SelectionMethod | SelectionFn,
     device: str | torch.device | None,
+    target_metric: TargetMetric = DEFAULT_TARGET_METRIC,
 ) -> SelectionFn:
     if callable(selection_method):
         return selection_method
@@ -748,10 +840,8 @@ def _selection_fn(
         return rank_by(raw_mean_diff_scores)
     if selection_method == "correlation":
         return rank_by(correlation_scores)
-    if selection_method == "acc_beam":
-        return partial(beam_search, criterion="accuracy", device=device)
-    if selection_method == "auc_beam":
-        return partial(beam_search, criterion="auc", device=device)
+    if selection_method == "beam":
+        return partial(beam_search, criterion=target_metric, device=device)
     raise ValueError(f"Invalid selection_method: {selection_method!r}")
 
 

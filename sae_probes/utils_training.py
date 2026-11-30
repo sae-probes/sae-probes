@@ -15,6 +15,8 @@ from sklearn.neighbors import KNeighborsClassifier
 from sklearn.neural_network import MLPClassifier
 from sklearn.preprocessing import StandardScaler
 
+from sae_probes.constants import TargetMetric, check_target_metric
+
 
 @dataclass
 class Metrics:
@@ -28,6 +30,9 @@ class BestClassifierResults(NamedTuple):
     metrics: Metrics
     classifier: ClassifierMixin
     scaler: StandardScaler | None
+    # find_best_reg: the validation value of the metric the regularization strength was
+    # chosen by (equal to metrics.val_auc when that metric is AUC)
+    val_target_metric: float | None = None
 
 
 def get_cv(X_train: np.ndarray, seed: int = 42):
@@ -70,10 +75,33 @@ def find_best_reg(
     penalty: str = "l2",
     seed: int = 1,
     cv_fold_inputs: Sequence[tuple[Any, Any]] | None = None,
+    target_metric: TargetMetric = "auc",
 ) -> BestClassifierResults:
     """
     Fit a logistic-regression probe, choosing its regularization strength C by
-    validation AUC on splits of the training set (`get_cv`).
+    validation on splits of the training set (`get_cv`), from 10 values between 1e5
+    and 1e-5.
+
+    `target_metric` is what the strength is chosen by:
+
+    - "auc" (default): the highest validation AUC (mean over the splits); of several
+      strengths with exactly that AUC, the weakest regularization (largest C). This is
+      what the library has always done.
+    - "accuracy" / "f1": the highest validation accuracy / F1 of the probe's
+      predictions at its 0.5 decision threshold (mean over the splits). Validation
+      sets are small, so several strengths usually share the highest value. Of those,
+      the one with the highest validation AUC is taken, and of those still tied, the
+      weakest regularization (largest C), as for "auc". Values within 1e-12 count as
+      tied.
+
+    F1 is the F1 this library reports as `test_f1`: scikit-learn's `f1_score` with
+    `average="weighted"` (the F1 of each class, weighted by the class's share of the
+    rows).
+
+    The returned `metrics.val_auc` is the validation AUC at the chosen strength, and
+    `val_target_metric` the validation value of `target_metric` there (the same number
+    for "auc"). With 3 or fewer training rows nothing is validated: scikit-learn's
+    default strength is used and both are computed on the training rows.
 
     `cv_fold_inputs` optionally gives, for each validation split in order, the inputs
     (X_fold_train, X_fold_val) to validate on instead of the corresponding rows of
@@ -81,6 +109,7 @@ def find_best_reg(
     a sparse probe) are validated without a leak: they are chosen again without the
     validation rows of each split. The final probe is always fitted on `X_train`.
     """
+    check_target_metric(target_metric)
     # Determine cross-validation strategy
     best_C = None
     if (
@@ -90,6 +119,7 @@ def find_best_reg(
 
         Cs = np.logspace(5, -5, 10)
         avg_scores = []
+        avg_target_scores = []
 
         if cv_fold_inputs is not None:
             n_splits = len(get_splits(cv, X_train, y_train))  # type: ignore
@@ -106,7 +136,7 @@ def find_best_reg(
             y_fold_train, y_fold_val = y_train[train_index], y_train[val_index]
 
             if len(np.unique(y_fold_train)) < 2:  # Add check for old version too
-                return 0.5  # Neutral score if training fold is single-class
+                return 0.5, 0.5  # Neutral scores if training fold is single-class
 
             if penalty == "l1":
                 model = LogisticRegression(
@@ -116,7 +146,10 @@ def find_best_reg(
                 model = LogisticRegression(C=C, random_state=seed, max_iter=1000)
             model.fit(X_fold_train, y_fold_train)
             y_pred_proba = model.predict_proba(X_fold_val)[:, 1]
-            return roc_auc_score(y_fold_val, y_pred_proba)
+            val_auc = roc_auc_score(y_fold_val, y_pred_proba)
+            if target_metric == "auc":
+                return val_auc, val_auc
+            return val_auc, _target_score(target_metric, y_fold_val, model, X_fold_val)
 
         for C in Cs:
             splits = get_splits(cv, X_train, y_train)
@@ -132,10 +165,14 @@ def find_best_reg(
                     for fold, (train_index, val_index) in enumerate(splits)  # type: ignore
                 ]
 
-            avg_scores.append(np.mean(fold_scores))  # type: ignore
+            avg_scores.append(np.mean([auc for auc, _ in fold_scores]))  # type: ignore
+            avg_target_scores.append(np.mean([score for _, score in fold_scores]))  # type: ignore
 
         # Find the index of the best score (max for classification, min for regression)
-        best_C_index = np.argmax(avg_scores)
+        if target_metric == "auc":
+            best_C_index = np.argmax(avg_scores)
+        else:
+            best_C_index = _best_strength_index(avg_target_scores, avg_scores)
         best_C = Cs[best_C_index]
 
     # Train final model with best C
@@ -167,16 +204,49 @@ def find_best_reg(
     y_test_pred_proba = final_model.predict_proba(X_test)[:, 1]
     test_auc = roc_auc_score(y_test, y_test_pred_proba)
     if best_C is not None:
-        val_auc = np.max(avg_scores)
+        val_auc = avg_scores[best_C_index]
+        val_target = avg_target_scores[best_C_index]
     else:
         val_auc = roc_auc_score(y_train, final_model.predict_proba(X_train)[:, 1])
+        if target_metric == "auc":
+            val_target = val_auc
+        else:
+            val_target = _target_score(target_metric, y_train, final_model, X_train)
     metrics = Metrics(
         test_f1=float(test_f1),
         test_acc=float(test_acc),
         test_auc=float(test_auc),
         val_auc=float(val_auc),
     )
-    return BestClassifierResults(metrics=metrics, classifier=final_model, scaler=None)
+    return BestClassifierResults(
+        metrics=metrics,
+        classifier=final_model,
+        scaler=None,
+        val_target_metric=float(val_target),
+    )
+
+
+def _target_score(target_metric: TargetMetric, y_true, model, X) -> float:
+    """Accuracy or (weighted) F1 of the model's predictions at its 0.5 threshold."""
+    y_pred = model.predict(X)
+    if target_metric == "accuracy":
+        return float(accuracy_score(y_true, y_pred))
+    if target_metric == "f1":
+        return float(f1_score(y_true, y_pred, average="weighted", zero_division=0))  # type: ignore[arg-type]
+    raise ValueError(f"Invalid target_metric: {target_metric!r}")
+
+
+def _best_strength_index(target_scores, auc_scores) -> int:
+    """
+    The strength chosen by a validation metric other than AUC, for strengths listed
+    from the weakest to the strongest regularization: the highest target score, then
+    the highest AUC, then the weakest regularization (values within 1e-12 are tied).
+    """
+    target = np.asarray(target_scores, dtype=float)
+    auc = np.asarray(auc_scores, dtype=float)
+    tied = np.flatnonzero(target >= target.max() - 1e-12)
+    tied = tied[auc[tied] >= auc[tied].max() - 1e-12]
+    return int(tied[0])
 
 
 def find_best_pcareg(
